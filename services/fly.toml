@@ -1,0 +1,21 @@
+# fly.toml — Table Tennis Predictor
+app = "table-tennis-predictor"
+primary_region = "lhr"  # London — closest free region to Nigeria
+
+[build]
+
+# No persistent HTTP service needed — this is a cron-only app
+# The machine starts, runs the script, then stops automatically
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 512
+
+# Cron schedule — runs daily at 00:00 UTC (2:00 AM your UTC+2 time)
+# Fly will spin up the machine, run CMD, then shut it down automatically
+[deploy]
+  strategy = "immediate"
+
+[checks]
+  # No HTTP checks needed for a cron-only app

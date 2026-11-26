@@ -1,313 +1,330 @@
 // table-tennis/scrapers/unified-scraper.js
+// PRIMARY: tabletennis.setkacup.com REAL API
+// Scrapes BOTH upcoming matches AND finished results (to build winner history)
+// saveResultsToDB is fully batched — no more per-row queries
+// statusId: 1 = upcoming, 2 = live, 3 = finished
+
 import axios from "axios";
 import pool from "../db/client.js";
 
-const SOFA_HEADERS = {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const SETKA_HEADERS = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
   Accept: "application/json, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Accept-Encoding": "gzip, deflate, br",
-  Referer: "https://www.sofascore.com/",
-  Origin: "https://www.sofascore.com",
-  "Cache-Control": "no-cache",
-  "Sec-Fetch-Dest": "empty",
-  "Sec-Fetch-Mode": "cors",
-  "Sec-Fetch-Site": "same-site",
+  Referer: "https://tabletennis.setkacup.com/",
 };
 
-// Leagues that typically have betting odds on major bookmakers
-const SUPPORTED_LEAGUES = [
-  // Ukrainian leagues (best coverage)
-  "Setka Cup",
-  "Ukr. Setka Cup",
-  "TT Cup",
+function fullName(p) {
+  if (!p) return null;
+  const f = (p.firstName || "").trim();
+  const l = (p.lastName || "").trim();
+  return `${f} ${l}`.trim() || null;
+}
 
-  // Russian leagues
-  "Russian Liga Pro",
-  "Liga Pro",
-  "Russia Liga Pro",
-  "TT Russian League",
+// ── Fetch one day's full tournament data ──────────────────────────────────────
+async function fetchDay(dateStr) {
+  const url = `https://tabletennis.setkacup.com/api/Tournaments/en?date=${dateStr}&`;
+  try {
+    const resp = await axios.get(url, {
+      headers: SETKA_HEADERS,
+      timeout: 15000,
+    });
+    return Array.isArray(resp.data) ? resp.data : [];
+  } catch (err) {
+    console.warn(`[TT-Scraper] Day ${dateStr} failed: ${err.message}`);
+    return [];
+  }
+}
 
-  // Czech leagues
-  "Czech Liga",
-  "Czech Republic",
-  "Czech Open",
-  "Czech Pro Series",
+// ── Parse tournaments into match records ──────────────────────────────────────
+function parseTournaments(tournaments, includeFinished = false) {
+  const matches = [];
 
-  // Belarus leagues
-  "Belarus Premier League",
-  "Belarus Open",
-  "Belarus Liga Pro",
+  for (const tourn of tournaments) {
+    const tournamentName = tourn.token || tourn.divisionToken || "Setka Cup";
 
-  // European leagues
-  "Poland Ekstraklasa",
-  "Germany Bundesliga",
-  "France Pro A",
-  "Sweden Elitserien",
-  "Austria Bundesliga",
-  "TT Elite Series",
-  "TT Star Series",
+    for (const m of tourn.matches || []) {
+      const home = fullName(m.player1);
+      const away = fullName(m.player2);
+      if (!home || !away || home.length < 2 || away.length < 2) continue;
 
-  // International tournaments
-  "ITTF World Tour",
-  "WTT Series",
-  "WTT Champions",
-  "WTT Star Contender",
-  "European Championship",
-  "World Championship",
+      const isFinished = m.statusId === 3;
+      const isUpcoming = m.statusId === 1;
+      const isLive = m.statusId === 2;
 
-  // Other known leagues
-  "TT Masters",
-  "Pro Series",
-  "Elite Series",
-  "Champions League",
-];
+      if (!includeFinished && isFinished) continue;
+      if (!isFinished && !isUpcoming && !isLive) continue;
 
-// Leagues to EXCLUDE (no betting odds or team events)
-const EXCLUDED_LEAGUES = [
-  "Youth",
-  "Junior",
-  "U19",
-  "U21",
-  "U23",
-  "Cadet",
-  "Women",
-  "Team Event",
-  "Nations",
-  "World Team",
-  "European Team",
-  "Mixed Doubles",
-  "Doubles",
-  "Qualifications",
-  "Qualification",
-  "Qualifying",
-];
+      // Determine winner for finished matches
+      let winnerName = null;
+      if (isFinished && m.winner) {
+        winnerName = fullName(m.winner);
+      } else if (
+        isFinished &&
+        m.player1Score != null &&
+        m.player2Score != null
+      ) {
+        winnerName = +m.player1Score > +m.player2Score ? home : away;
+      }
 
-function shouldIncludeMatch(tournament, playerA, playerB) {
-  if (!tournament) return true;
-
-  const tournamentLower = tournament.toLowerCase();
-
-  // Check excluded patterns
-  for (const exclude of EXCLUDED_LEAGUES) {
-    if (tournamentLower.includes(exclude.toLowerCase())) {
-      return false;
+      matches.push({
+        home: home.substring(0, 100),
+        away: away.substring(0, 100),
+        tournament: tournamentName.substring(0, 100),
+        scheduledAt: m.startDate ? new Date(m.startDate).toISOString() : null,
+        source: "SetkaCup",
+        externalId: `setka_${m.id}`,
+        statusId: m.statusId,
+        isFinished,
+        winnerName,
+        homeSets: m.player1Score != null ? +m.player1Score : null,
+        awaySets: m.player2Score != null ? +m.player2Score : null,
+      });
     }
   }
 
-  // Check if it's a supported league
-  const isSupported = SUPPORTED_LEAGUES.some((league) =>
-    tournamentLower.includes(league.toLowerCase()),
-  );
-
-  // Also include if both players look like individuals (have initials with dots)
-  // This catches unclassified leagues that are still individual matches
-  const hasPlayerInitials =
-    (playerA && (playerA.includes(".") || /[A-Z]\./.test(playerA))) ||
-    (playerB && (playerB.includes(".") || /[A-Z]\./.test(playerB)));
-
-  // Check for common European names (indicates individual match)
-  const europeanNamePattern = /^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:\s+[A-Z]\.)?$/;
-  const looksLikeIndividual =
-    europeanNamePattern.test(playerA) && europeanNamePattern.test(playerB);
-
-  // Exclude country vs country
-  const isCountryMatch =
-    playerA &&
-    /^[A-Z][a-z]+$/.test(playerA) &&
-    playerA.length < 20 &&
-    playerB &&
-    /^[A-Z][a-z]+$/.test(playerB) &&
-    playerB.length < 20;
-
-  if (isCountryMatch) return false;
-
-  return isSupported || hasPlayerInitials || looksLikeIndividual;
+  return matches;
 }
 
+// ── Main scraper class ────────────────────────────────────────────────────────
 class UnifiedTableTennisScraper {
   async init() {
-    console.log("[TT-Scraper] Scraper initialized (league-filtered mode)");
+    console.log("[TT-Scraper] Scraper initialized (Setka Cup API mode)");
   }
 
   async close() {
     console.log("[TT-Scraper] Scraper closed");
   }
 
-  async scrapeSofaScore() {
-    const matches = [];
-    let totalScraped = 0;
-    let totalFiltered = 0;
-
-    try {
-      // Fetch today + next 7 days for better coverage
-      for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
-        const date = new Date();
-        date.setDate(date.getDate() + dayOffset);
-        const dateStr = date.toISOString().split("T")[0];
-
-        const url = `https://api.sofascore.com/api/v1/sport/table-tennis/scheduled-events/${dateStr}`;
-        const res = await axios.get(url, {
-          headers: SOFA_HEADERS,
-          timeout: 15000,
-        });
-        const events = res.data?.events || [];
-        totalScraped += events.length;
-
-        for (const ev of events) {
-          const home = ev.homeTeam?.name || ev.homeTeam?.shortName;
-          const away = ev.awayTeam?.name || ev.awayTeam?.shortName;
-          const tournament =
-            ev.tournament?.name ||
-            ev.tournament?.category?.name ||
-            "Table Tennis";
-          const scheduledAt = ev.startTimestamp
-            ? new Date(ev.startTimestamp * 1000).toISOString()
-            : null;
-
-          if (home && away && home.length > 2 && away.length > 2) {
-            if (shouldIncludeMatch(tournament, home, away)) {
-              matches.push({
-                home: home.trim().substring(0, 100),
-                away: away.trim().substring(0, 100),
-                tournament: tournament.substring(0, 100),
-                scheduledAt,
-                source: "SofaScore",
-                externalId: `sofa_${ev.id}`,
-                tournamentId: ev.tournament?.id,
-                categoryId: ev.tournament?.category?.id,
-              });
-            } else {
-              totalFiltered++;
-            }
-          }
-        }
-
-        // Small delay between day requests
-        await new Promise((r) => setTimeout(r, 200));
-      }
-
-      console.log(
-        `[TT-Scraper] SofaScore: ${matches.length} matches kept (filtered ${totalFiltered} from ${totalScraped} total)`,
-      );
-    } catch (err) {
-      console.error("[TT-Scraper] SofaScore error:", err.message);
-    }
-    return matches;
-  }
-
-  async scrapeFlashScore() {
-    // FlashScore integration - can be added later
-    return [];
-  }
-
-  async scrapeITTFData() {
-    console.log("[TT-Scraper] Fetching rankings...");
-    return [];
-  }
-
+  // Scrape upcoming matches for today + tomorrow
   async scrapeAllSources() {
-    const matches = await this.scrapeSofaScore();
-    return this.deduplicateMatches(matches);
+    console.log("[TT-Scraper] 🏓 Fetching Setka Cup upcoming matches...");
+    const matches = [];
+
+    for (let d = 0; d <= 1; d++) {
+      const date = new Date();
+      date.setDate(date.getDate() + d);
+      const dateStr = date.toISOString().split("T")[0];
+      const tournaments = await fetchDay(dateStr);
+      const parsed = parseTournaments(tournaments, false); // upcoming only
+      matches.push(...parsed);
+      await sleep(300);
+    }
+
+    const unique = this.deduplicateMatches(matches);
+    console.log(`[TT-Scraper] ✅ Setka Cup: ${unique.length} upcoming matches`);
+    return unique;
+  }
+
+  // Scrape finished matches for last N days (to update winner_id and results)
+  async scrapeFinishedResults(daysBack = 3) {
+    console.log(
+      `[TT-Scraper] 📊 Fetching finished results (last ${daysBack} days)...`,
+    );
+    const matches = [];
+
+    for (let d = 1; d <= daysBack; d++) {
+      const date = new Date();
+      date.setDate(date.getDate() - d);
+      const dateStr = date.toISOString().split("T")[0];
+      const tournaments = await fetchDay(dateStr);
+      const parsed = parseTournaments(tournaments, true); // include finished
+      const finished = parsed.filter((m) => m.isFinished);
+      matches.push(...finished);
+      await sleep(300);
+    }
+
+    // Also check today's finished matches
+    const todayStr = new Date().toISOString().split("T")[0];
+    const todayTourns = await fetchDay(todayStr);
+    const todayParsed = parseTournaments(todayTourns, true);
+    matches.push(...todayParsed.filter((m) => m.isFinished));
+
+    const unique = this.deduplicateMatches(matches);
+    console.log(`[TT-Scraper] ✅ Found ${unique.length} finished matches`);
+    return unique;
   }
 
   deduplicateMatches(matches) {
     const seen = new Map();
     for (const m of matches) {
-      const key =
-        m.externalId || `${m.home.toLowerCase()}|${m.away.toLowerCase()}`;
-      if (!seen.has(key)) seen.set(key, m);
+      if (!seen.has(m.externalId)) seen.set(m.externalId, m);
     }
-    const unique = [...seen.values()];
-    if (matches.length !== unique.length) {
-      console.log(
-        `[TT-Scraper] Deduplicated: ${matches.length} → ${unique.length} unique matches`,
-      );
-    }
-    return unique;
+    return [...seen.values()];
   }
 
+  // ── Save upcoming matches to DB ─────────────────────────────────────────────
   async saveMatchesToDB(matches) {
     if (matches.length === 0) return 0;
-
     console.log(
       `[TT-Scraper] Preparing ${matches.length} matches for batch insert...`,
     );
 
-    const uniquePlayers = new Set();
-    const uniqueTournaments = new Set();
-
-    for (const match of matches) {
-      uniquePlayers.add(match.home);
-      uniquePlayers.add(match.away);
-      uniqueTournaments.add(match.tournament);
-    }
-
-    console.log(`[TT-Scraper] Creating ${uniquePlayers.size} players...`);
     const playerIds = new Map();
-    for (const name of uniquePlayers) {
-      const res = await pool.query(
-        "INSERT INTO players (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-        [name],
-      );
-      playerIds.set(name, res.rows[0].id);
-    }
-
-    console.log(
-      `[TT-Scraper] Creating ${uniqueTournaments.size} tournaments...`,
-    );
     const tournamentIds = new Map();
-    for (const name of uniqueTournaments) {
-      const res = await pool.query(
-        "INSERT INTO tournaments (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-        [name],
-      );
-      tournamentIds.set(name, res.rows[0].id);
+    const players = new Set(),
+      tourns = new Set();
+
+    for (const m of matches) {
+      if (m.home) players.add(m.home);
+      if (m.away) players.add(m.away);
+      if (m.tournament) tourns.add(m.tournament);
     }
 
-    console.log(
-      `[TT-Scraper] Inserting ${matches.length} matches in batches...`,
-    );
-    const batchSize = 500;
-    let inserted = 0;
+    for (const name of players) {
+      const r = await pool.query(
+        "INSERT INTO players (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
+        [name],
+      );
+      playerIds.set(name, r.rows[0].id);
+    }
 
-    for (let i = 0; i < matches.length; i += batchSize) {
-      const batch = matches.slice(i, i + batchSize);
-      const values = [];
-      const placeholders = [];
+    for (const name of tourns) {
+      const r = await pool.query(
+        "INSERT INTO tournaments (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
+        [name],
+      );
+      tournamentIds.set(name, r.rows[0].id);
+    }
+
+    let inserted = 0;
+    const BS = 500;
+
+    for (let i = 0; i < matches.length; i += BS) {
+      const batch = matches.slice(i, i + BS);
+      const vals = [],
+        ph = [];
 
       for (let j = 0; j < batch.length; j++) {
-        const m = batch[j];
-        const offset = j * 6;
-        placeholders.push(
-          `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6})`,
+        const m = batch[j],
+          o = j * 6;
+        ph.push(
+          `($${o + 1},$${o + 2},$${o + 3},$${o + 4},$${o + 5},$${o + 6})`,
         );
-        values.push(
+        vals.push(
           m.externalId.substring(0, 100),
           tournamentIds.get(m.tournament),
           playerIds.get(m.home),
           playerIds.get(m.away),
-          m.scheduledAt || new Date(Date.now() + 12 * 3600000).toISOString(),
+          m.scheduledAt || new Date(Date.now() + 3600000).toISOString(),
           "upcoming",
         );
       }
 
-      const query = `
-        INSERT INTO matches (external_id, tournament_id, player_a_id, player_b_id, scheduled_at, status)
-        VALUES ${placeholders.join(", ")}
-        ON CONFLICT (external_id) DO NOTHING
-      `;
-
-      const result = await pool.query(query, values);
-      inserted += result.rowCount;
+      const r = await pool.query(
+        `INSERT INTO matches (external_id,tournament_id,player_a_id,player_b_id,scheduled_at,status)
+         VALUES ${ph.join(",")} ON CONFLICT (external_id) DO NOTHING`,
+        vals,
+      );
+      inserted += r.rowCount;
       console.log(
-        `  Batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(matches.length / batchSize)}: inserted ${result.rowCount} matches`,
+        `  Batch ${Math.floor(i / BS) + 1}/${Math.ceil(matches.length / BS)}: inserted ${r.rowCount}`,
       );
     }
 
     console.log(`[TT-Scraper] ✅ Inserted ${inserted} new matches`);
     return inserted;
+  }
+
+  // ── Save finished results — FULLY BATCHED (was: 1 query per row) ─────────────
+  async saveResultsToDB(matches) {
+    if (matches.length === 0) return 0;
+    console.log(`[TT-Scraper] 💾 Saving ${matches.length} finished results...`);
+
+    const players = new Set(),
+      tourns = new Set();
+    const playerIds = new Map(),
+      tournamentIds = new Map();
+
+    for (const m of matches) {
+      if (m.home) players.add(m.home);
+      if (m.away) players.add(m.away);
+      if (m.winnerName) players.add(m.winnerName);
+      if (m.tournament) tourns.add(m.tournament);
+    }
+
+    // ── Bulk upsert all players in one query ──────────────────────────────────
+    const playerNames = [...players];
+    if (playerNames.length > 0) {
+      const ph = playerNames.map((_, i) => `($${i + 1})`).join(",");
+      const r = await pool.query(
+        `INSERT INTO players (name) VALUES ${ph}
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, name`,
+        playerNames,
+      );
+      for (const row of r.rows) playerIds.set(row.name, row.id);
+    }
+
+    // ── Bulk upsert all tournaments in one query ──────────────────────────────
+    const tournNames = [...tourns];
+    if (tournNames.length > 0) {
+      const ph = tournNames.map((_, i) => `($${i + 1})`).join(",");
+      const r = await pool.query(
+        `INSERT INTO tournaments (name) VALUES ${ph}
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id, name`,
+        tournNames,
+      );
+      for (const row of r.rows) tournamentIds.set(row.name, row.id);
+    }
+
+    // ── Batch upsert finished matches — 200 rows per batch ───────────────────
+    const BS = 200;
+    let updated = 0;
+
+    for (let i = 0; i < matches.length; i += BS) {
+      const batch = matches.slice(i, i + BS);
+      const vals = [],
+        ph = [];
+
+      for (let j = 0; j < batch.length; j++) {
+        const m = batch[j];
+        const o = j * 8;
+        ph.push(
+          `($${o + 1},$${o + 2},$${o + 3},$${o + 4},$${o + 5},'finished',$${o + 6},$${o + 7},$${o + 8},NOW())`,
+        );
+        vals.push(
+          m.externalId.substring(0, 100),
+          tournamentIds.get(m.tournament),
+          playerIds.get(m.home),
+          playerIds.get(m.away),
+          m.scheduledAt || new Date().toISOString(),
+          m.winnerName ? (playerIds.get(m.winnerName) ?? null) : null,
+          m.homeSets ?? null,
+          m.awaySets ?? null,
+        );
+      }
+
+      try {
+        const r = await pool.query(
+          `INSERT INTO matches
+             (external_id, tournament_id, player_a_id, player_b_id,
+              scheduled_at, status, winner_id, final_score_a, final_score_b, completed_at)
+           VALUES ${ph.join(",")}
+           ON CONFLICT (external_id) DO UPDATE SET
+             status        = 'finished',
+             winner_id     = EXCLUDED.winner_id,
+             final_score_a = EXCLUDED.final_score_a,
+             final_score_b = EXCLUDED.final_score_b,
+             completed_at  = EXCLUDED.completed_at`,
+          vals,
+        );
+        updated += r.rowCount;
+        console.log(
+          `  Batch ${Math.floor(i / BS) + 1}/${Math.ceil(matches.length / BS)}: ${r.rowCount} rows`,
+        );
+      } catch (err) {
+        console.warn(
+          `  Batch ${Math.floor(i / BS) + 1} failed: ${err.message}`,
+        );
+      }
+    }
+
+    console.log(`[TT-Scraper] ✅ Updated ${updated} finished results`);
+    return updated;
   }
 }
 

@@ -1,0 +1,30 @@
+[
+  {
+    "timestamp": "2026-11-11T14:37:28Z",
+    "active_version": "v_1794407856",
+    "drift_status": "CRITICAL",
+    "critical_drift_features": [
+      "home_clean_sheet_rate_l10",
+      "home_tempo_shots_l10",
+      "home_tempo_possession_l10",
+      "home_rest_days",
+      "home_congestion_14d",
+      "away_split_def_l5",
+      "away_rest_days",
+      "away_congestion_14d",
+      "league_no_streak_rate",
+      "league_avg_goals",
+      "h2h_matches_count",
+      "h2h_no_streak_rate",
+      "rest_days_diff",
+      "congestion_diff"
+    ],
+    "retrained": true,
+    "retrain_details": {
+      "candidate_version": "v_1794407856",
+      "promoted": true,
+      "candidate_brier": 0.20135,
+      "active_brier": 0.20135
+    }
+  }
+]

@@ -2,10 +2,17 @@
   "build": {
     "builder": "NIXPACKS"
   },
+  "deploy": {
+    "startCommand": "node bot-football.js"
+  },
   "crons": [
     {
-      "schedule": "0 5 * * *",
-      "command": "cd /app/table-tennis && npm run daily"
+      "schedule": "0 7 * * *",
+      "command": "node index-football.js"
+    },
+    {
+      "schedule": "0 14 * * *",
+      "command": "node index-football.js"
     }
   ]
 }

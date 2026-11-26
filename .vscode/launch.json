@@ -1,0 +1,74 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Football Bot - Dry-Run (Next 24h Top Picks)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/index-football.js",
+      "args": ["--dry-run"],
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Football Bot - Live Scan and Telegram Alerts",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/index-football.js",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Football Telegram Bot Daemon (bot-football.js)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/bot-football.js",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Football Bot - Grade Finished Matches",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/index-football.js",
+      "args": ["--grade"],
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Football Bot - Quick Status Check",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/index-football.js",
+      "args": ["--quick"],
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Run All Football Tests (Node built-in runner)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["--test"],
+      "args": [
+        "tests/football-labeling.test.js",
+        "tests/football-picks-selector.test.js",
+        "tests/football-leakage.test.js",
+        "tests/football-tracker.test.js"
+      ],
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Python - Run Web Dashboard (app.py)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/app.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Python - Run All Unit Tests (pytest)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["tests", "-v"],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

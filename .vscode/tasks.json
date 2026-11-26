@@ -1,0 +1,27 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start Web App",
+      "type": "shell",
+      "command": ".\\.venv\\Scripts\\python.exe app.py",
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Run Batch Predictions",
+      "type": "shell",
+      "command": ".\\.venv\\Scripts\\python.exe predict.py --batch",
+      "problemMatcher": []
+    },
+    {
+      "label": "Run Pytest Suite",
+      "type": "shell",
+      "command": ".\\.venv\\Scripts\\python.exe -m pytest tests/ -v",
+      "problemMatcher": []
+    }
+  ]
+}

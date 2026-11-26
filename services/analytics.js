@@ -6,18 +6,18 @@ class TableTennisAnalytics {
   async calculatePlayerForm(playerId, matches = 10) {
     const result = await pool.query(
       `
-      SELECT 
-        COUNT(*) as total_matches,
-        SUM(CASE WHEN winner_id = $1 THEN 1 ELSE 0 END) as wins,
-        AVG(player_a_points + player_b_points) as avg_points,
-        STDDEV(player_a_points + player_b_points) as point_volatility
-      FROM matches m
-      JOIN match_sets ms ON m.id = ms.match_id
-      WHERE (player_a_id = $1 OR player_b_id = $1)
-        AND m.completed_at > NOW() - INTERVAL '30 days'
-      ORDER BY m.completed_at DESC
-      LIMIT $2
-    `,
+        SELECT 
+          COUNT(*) as total_matches,
+          SUM(CASE WHEN winner_id = $1 THEN 1 ELSE 0 END) as wins,
+          AVG(player_a_points + player_b_points) as avg_points,
+          STDDEV(player_a_points + player_b_points) as point_volatility
+        FROM matches m
+        JOIN match_sets ms ON m.id = ms.match_id
+        WHERE (player_a_id = $1 OR player_b_id = $1)
+          AND m.completed_at > NOW() - INTERVAL '30 days'
+        ORDER BY m.completed_at DESC
+        LIMIT $2
+      `,
       [playerId, matches],
     );
 
@@ -36,14 +36,14 @@ class TableTennisAnalytics {
   async calculateFatigueIndex(playerId, matchDate) {
     const result = await pool.query(
       `
-      SELECT 
-        COUNT(*) as matches_today,
-        EXTRACT(HOUR FROM (MIN(m.scheduled_at) - NOW())) as rest_hours
-      FROM matches m
-      WHERE (player_a_id = $1 OR player_b_id = $1)
-        AND DATE(m.scheduled_at) = DATE($2)
-        AND m.scheduled_at < $2
-    `,
+        SELECT 
+          COUNT(*) as matches_today,
+          EXTRACT(HOUR FROM (MIN(m.scheduled_at) - NOW())) as rest_hours
+        FROM matches m
+        WHERE (player_a_id = $1 OR player_b_id = $1)
+          AND DATE(m.scheduled_at) = DATE($2)
+          AND m.scheduled_at < $2
+      `,
       [playerId, matchDate],
     );
 
@@ -67,14 +67,14 @@ class TableTennisAnalytics {
   async calculateHomeAdvantage(playerId, tournamentId) {
     const result = await pool.query(
       `
-      SELECT 
-        COUNT(*) as matches,
-        SUM(CASE WHEN winner_id = $1 THEN 1 ELSE 0 END) as wins
-      FROM matches m
-      JOIN tournaments t ON m.tournament_id = t.id
-      WHERE (player_a_id = $1 OR player_b_id = $1)
-        AND t.id = $2
-    `,
+        SELECT 
+          COUNT(*) as matches,
+          SUM(CASE WHEN winner_id = $1 THEN 1 ELSE 0 END) as wins
+        FROM matches m
+        JOIN tournaments t ON m.tournament_id = t.id
+        WHERE (player_a_id = $1 OR player_b_id = $1)
+          AND t.id = $2
+      `,
       [playerId, tournamentId],
     );
 
@@ -86,15 +86,15 @@ class TableTennisAnalytics {
   async predictMatchOutcome(matchId, eloProb, marketOdds) {
     const match = await pool.query(
       `
-      SELECT m.*, 
-             p1.name as player_a_name, p2.name as player_b_name,
-             t.name as tournament_name
-      FROM matches m
-      JOIN players p1 ON m.player_a_id = p1.id
-      JOIN players p2 ON m.player_b_id = p2.id
-      LEFT JOIN tournaments t ON m.tournament_id = t.id
-      WHERE m.id = $1
-    `,
+        SELECT m.*, 
+              p1.name as player_a_name, p2.name as player_b_name,
+              t.name as tournament_name
+        FROM matches m
+        JOIN players p1 ON m.player_a_id = p1.id
+        JOIN players p2 ON m.player_b_id = p2.id
+        LEFT JOIN tournaments t ON m.tournament_id = t.id
+        WHERE m.id = $1
+      `,
       [matchId],
     );
 

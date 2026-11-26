@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS players (
 -- Tournaments Table
 CREATE TABLE IF NOT EXISTS tournaments (
   id SERIAL PRIMARY KEY,
-  name VARCHAR(255) NOT NULL,
+  name VARCHAR(255) UNIQUE NOT NULL,
   league VARCHAR(100),
   tier VARCHAR(50),
   created_at TIMESTAMP DEFAULT NOW()
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS tournaments (
 -- Matches Table
 CREATE TABLE IF NOT EXISTS matches (
   id SERIAL PRIMARY KEY,
-  external_id VARCHAR(100) UNIQUE,
+  external_id VARCHAR(100) UNIQUE NOT NULL,
   tournament_id INTEGER REFERENCES tournaments(id),
   player_a_id INTEGER REFERENCES players(id),
   player_b_id INTEGER REFERENCES players(id),
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS player_ratings (
   id SERIAL PRIMARY KEY,
   player_id INTEGER REFERENCES players(id),
   rating_value NUMERIC(10,2) NOT NULL,
+  games_played INTEGER DEFAULT 0,
   effective_date DATE NOT NULL,
   created_at TIMESTAMP DEFAULT NOW()
 );
@@ -86,6 +87,43 @@ CREATE TABLE IF NOT EXISTS bets (
   created_at TIMESTAMP DEFAULT NOW()
 );
 
+-- Safety net: ensure tournaments.name has a UNIQUE constraint
+-- (saveMatchesToDB does ON CONFLICT (name) which requires this)
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'tournaments_name_key'
+  ) THEN
+    ALTER TABLE tournaments ADD CONSTRAINT tournaments_name_key UNIQUE (name);
+  END IF;
+END $$;
+
+-- Safety net: add games_played if table already existed without it
+ALTER TABLE player_ratings ADD COLUMN IF NOT EXISTS games_played INTEGER DEFAULT 0;
+
+-- Safety net: ensure matches.external_id has a real UNIQUE constraint
+-- (handles the case where the table was created before this constraint existed)
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'matches_external_id_key'
+  ) THEN
+    ALTER TABLE matches ADD CONSTRAINT matches_external_id_key UNIQUE (external_id);
+  END IF;
+END $$;
+
+-- Safety net: elo-bootstrap.js upserts ON CONFLICT (player_id, effective_date)
+-- so player_ratings needs a matching unique constraint on that pair
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'player_ratings_player_date_key'
+  ) THEN
+    ALTER TABLE player_ratings
+      ADD CONSTRAINT player_ratings_player_date_key UNIQUE (player_id, effective_date);
+  END IF;
+END $$;
+
 -- Add some useful indexes
 CREATE INDEX IF NOT EXISTS idx_matches_scheduled ON matches(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_matches_players ON matches(player_a_id, player_b_id);
@@ -110,6 +148,44 @@ async function runSchema() {
 
     console.log(`[TT-Schema] Found ${result.rows.length} tables now:`);
     result.rows.forEach((row) => console.log(`   - ${row.table_name}`));
+
+    // Verify the critical columns/constraints actually exist
+    const cols = await pool.query(`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'player_ratings' AND column_name = 'games_played';
+    `);
+    console.log(
+      cols.rows.length
+        ? "[TT-Schema] ✅ player_ratings.games_played confirmed"
+        : "[TT-Schema] ❌ games_played STILL missing — check for errors above",
+    );
+
+    const constraint = await pool.query(`
+      SELECT conname FROM pg_constraint WHERE conname = 'matches_external_id_key';
+    `);
+    console.log(
+      constraint.rows.length
+        ? "[TT-Schema] ✅ matches.external_id UNIQUE constraint confirmed"
+        : "[TT-Schema] ❌ external_id constraint STILL missing — check for errors above",
+    );
+
+    const ratingsConstraint = await pool.query(`
+      SELECT conname FROM pg_constraint WHERE conname = 'player_ratings_player_date_key';
+    `);
+    console.log(
+      ratingsConstraint.rows.length
+        ? "[TT-Schema] ✅ player_ratings (player_id, effective_date) UNIQUE constraint confirmed"
+        : "[TT-Schema] ❌ player_ratings constraint STILL missing — check for errors above",
+    );
+
+    const tournamentsConstraint = await pool.query(`
+      SELECT conname FROM pg_constraint WHERE conname = 'tournaments_name_key';
+    `);
+    console.log(
+      tournamentsConstraint.rows.length
+        ? "[TT-Schema] ✅ tournaments.name UNIQUE constraint confirmed"
+        : "[TT-Schema] ❌ tournaments.name constraint STILL missing — check for errors above",
+    );
   } catch (err) {
     console.error("[TT-Schema] ❌ Failed to apply schema:", err.message);
   } finally {

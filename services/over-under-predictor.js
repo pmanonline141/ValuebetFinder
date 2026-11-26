@@ -1,225 +1,543 @@
-// table-tennis/services/over-under-predictor.js
+ // table-tennis/services/over-under-predictor.js  [UPGRADED v2.1]
+// Improvements over v1:
+//   • H2H win rate from match history (last 20 head-to-head games)
+//   • Recent form (last 5 matches weighted more than lifetime win rate)
+//   • Fixed composite score (gamesScore was calculated but never used)
+//   • ELITE confidence tier added (was: LOW/MEDIUM/HIGH, now: +ELITE)
+//   • Form momentum signal (on hot streak = boosts Over, cold streak = reduces)
+//   • Narrative upgraded to include H2H and form context
+//   • Filter: minimum compositeScore 55 before sending to Telegram
+//
+// Patch v2.1 (Volkov vs Troian post-mortem fixes):
+//   FIX 1 — Form mismatch penalty now scales with streak severity (up to -20%)
+//            v2: flat -5% regardless of streak length → missed 0-3 blowout
+//   FIX 2 — Win rate "balanced" window tightened (0.38-0.62, gap < 10pp)
+//            v2: 0.35-0.65 window called 49% vs 59% "balanced" — it isn't
+//   FIX 3 — H2H dominance threshold lowered to 65% (was 70%), reduction raised
+//            to 0.10 (was 0.06); also now triggers at 4+ meetings (was 5+)
+
 import pool from "../db/client.js";
 import { expectedScore } from "../utils/elo.js";
 
-/**
- * Over/Under Predictor for Table Tennis
- *
- * CRITICAL FIX: OVER 3.5 SETS and UNDER 74.5 POINTS are mutually exclusive
- * - If match goes to 4+ sets (OVER 3.5), points will almost always exceed 74.5
- * - Only possible exception is extremely low-scoring 3-1 match (rare)
- * - Therefore: OVER 3.5 SETS should imply OVER 74.5 POINTS with high confidence
- */
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
 
-async function getPlayerSetStats(playerName) {
+/** Lifetime win rate + Elo for a player */
+async function getPlayerStats(playerName) {
   try {
     const { rows } = await pool.query(
-      `
-      SELECT 
-        COUNT(*) as total_matches,
-        AVG(CASE WHEN winner_id = p.id THEN 1 ELSE 0 END) as win_rate,
-        pr.rating_value,
-        pr.games_played
-      FROM players p
-      LEFT JOIN player_ratings pr ON p.id = pr.player_id
-      LEFT JOIN matches m ON (m.player_a_id = p.id OR m.player_b_id = p.id)
-      WHERE p.name = $1
-        AND pr.games_played >= 5
-      GROUP BY p.id, pr.rating_value, pr.games_played
-      ORDER BY pr.effective_date DESC
-      LIMIT 1
-    `,
+      `SELECT
+         p.id,
+         p.name,
+         pr.rating_value,
+         pr.games_played,
+         COUNT(m.id)                                        AS total_matches,
+         SUM(CASE WHEN m.winner_id = p.id THEN 1 ELSE 0 END) AS wins
+       FROM players p
+       LEFT JOIN player_ratings pr ON p.id = pr.player_id
+         AND pr.effective_date = (
+           SELECT MAX(effective_date)
+           FROM player_ratings
+           WHERE player_id = p.id AND games_played >= 5
+         )
+       LEFT JOIN matches m
+         ON (m.player_a_id = p.id OR m.player_b_id = p.id)
+         AND m.status = 'finished'
+       WHERE p.name = $1
+       GROUP BY p.id, p.name, pr.rating_value, pr.games_played`,
       [playerName],
     );
+
     if (rows.length === 0) return null;
-    return rows[0];
+    const row = rows[0];
+    const total = parseInt(row.total_matches) || 0;
+    const wins  = parseInt(row.wins)          || 0;
+
+    return {
+      id:           row.id,
+      name:         row.name,
+      rating:       parseFloat(row.rating_value) || 1500,
+      gamesPlayed:  parseInt(row.games_played)   || 0,
+      totalMatches: total,
+      wins,
+      winRate: total > 0 ? wins / total : 0.5,
+    };
   } catch (_) {
     return null;
   }
 }
 
+/**
+ * Recent form: last N finished matches for a player.
+ * Returns { formWinRate, streak, lastN }
+ *   formWinRate – win% over last N matches
+ *   streak      – positive = winning streak, negative = losing streak
+ *   lastN       – array of 1 (win) / 0 (loss), most recent first
+ */
+async function getRecentForm(playerId, n = 5) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT winner_id
+       FROM matches
+       WHERE (player_a_id = $1 OR player_b_id = $1)
+         AND status = 'finished'
+         AND winner_id IS NOT NULL
+       ORDER BY scheduled_at DESC
+       LIMIT $2`,
+      [playerId, n],
+    );
+
+    if (rows.length === 0) return { formWinRate: 0.5, streak: 0, lastN: [] };
+
+    const lastN  = rows.map((r) => (r.winner_id === playerId ? 1 : 0));
+    const wins   = lastN.reduce((s, v) => s + v, 0);
+    const formWinRate = wins / lastN.length;
+
+    // Streak: count consecutive same results from the front
+    let streak = 0;
+    const first = lastN[0];
+    for (const r of lastN) {
+      if (r === first) streak++;
+      else break;
+    }
+    if (first === 0) streak = -streak; // losing streak is negative
+
+    return { formWinRate, streak, lastN };
+  } catch (_) {
+    return { formWinRate: 0.5, streak: 0, lastN: [] };
+  }
+}
+
+/**
+ * H2H: head-to-head record between two player IDs (last 20 meetings).
+ * Returns { h2hWinsA, h2hWinsB, h2hTotal, h2hWinRateA }
+ */
+async function getH2H(playerIdA, playerIdB) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT winner_id
+       FROM matches
+       WHERE ((player_a_id = $1 AND player_b_id = $2)
+           OR (player_a_id = $2 AND player_b_id = $1))
+         AND status = 'finished'
+         AND winner_id IS NOT NULL
+       ORDER BY scheduled_at DESC
+       LIMIT 20`,
+      [playerIdA, playerIdB],
+    );
+
+    if (rows.length === 0)
+      return { h2hWinsA: 0, h2hWinsB: 0, h2hTotal: 0, h2hWinRateA: 0.5 };
+
+    const h2hWinsA = rows.filter((r) => r.winner_id === playerIdA).length;
+    const h2hWinsB = rows.length - h2hWinsA;
+
+    return {
+      h2hWinsA,
+      h2hWinsB,
+      h2hTotal: rows.length,
+      h2hWinRateA: h2hWinsA / rows.length,
+    };
+  } catch (_) {
+    return { h2hWinsA: 0, h2hWinsB: 0, h2hTotal: 0, h2hWinRateA: 0.5 };
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CORE PREDICTOR
+// ─────────────────────────────────────────────────────────────────────────────
 export async function predictOverUnder(
-  ratingA,
-  ratingB,
-  gamesA,
-  gamesB,
-  playerA,
-  playerB,
+  ratingA, ratingB,
+  gamesA,  gamesB,
+  playerA, playerB,
 ) {
-  const eloDiff = Math.abs(ratingA - ratingB);
+  const eloDiff    = Math.abs(ratingA - ratingB);
   const winProbFav = expectedScore(
     Math.max(ratingA, ratingB),
     Math.min(ratingA, ratingB),
   );
+  const minGames = Math.min(gamesA, gamesB);
 
-  // Calculate probability of OVER 3.5 SETS (match goes to 4+ sets)
+  // ── Fetch enriched stats ─────────────────────────────────────────────────
+  const [statsA, statsB] = await Promise.all([
+    getPlayerStats(playerA),
+    getPlayerStats(playerB),
+  ]);
+
+  let winRateA    = 0.5, winRateB    = 0.5;
+  let gamesA_real = 0,   gamesB_real = 0;
+  let formA = { formWinRate: 0.5, streak: 0, lastN: [] };
+  let formB = { formWinRate: 0.5, streak: 0, lastN: [] };
+  let h2h   = { h2hWinsA: 0, h2hWinsB: 0, h2hTotal: 0, h2hWinRateA: 0.5 };
+
+  if (statsA && statsA.totalMatches >= 3) {
+    winRateA    = statsA.winRate;
+    gamesA_real = statsA.totalMatches;
+    formA       = await getRecentForm(statsA.id, 5);
+  }
+  if (statsB && statsB.totalMatches >= 3) {
+    winRateB    = statsB.winRate;
+    gamesB_real = statsB.totalMatches;
+    formB       = await getRecentForm(statsB.id, 5);
+  }
+  if (statsA?.id && statsB?.id) {
+    h2h = await getH2H(statsA.id, statsB.id);
+  }
+
+  // ── Balanced win-rate flag ───────────────────────────────────────────────
+  // FIX 2: tightened from 0.35-0.65 to 0.38-0.62, AND added a gap cap of 10pp
+  // Old logic called 48.7% vs 59.1% "balanced" — a 10.4pp gap is NOT balanced
+  const winRateGap = Math.abs(winRateA - winRateB);
+  const bothBalanced =
+    statsA && statsB &&
+    statsA.totalMatches >= 3 && statsB.totalMatches >= 3 &&
+    winRateA >= 0.38 && winRateA <= 0.62 &&
+    winRateB >= 0.38 && winRateB <= 0.62 &&
+    winRateGap < 0.10; // NEW: both players must be within 10pp of each other
+  const winRateGapFlag = bothBalanced;
+
+  // ── Recent-form effective win rate (60% recent + 40% lifetime) ──────────
+  const effWinRateA = 0.6 * formA.formWinRate + 0.4 * winRateA;
+  const effWinRateB = 0.6 * formB.formWinRate + 0.4 * winRateB;
+
+  // How close are the two players RIGHT NOW (form-adjusted)
+  const formGap = Math.abs(effWinRateA - effWinRateB);
+  const formBalanced = formGap < 0.15; // within 15 pp
+
+  // ── H2H signal ──────────────────────────────────────────────────────────
+  // FIX 3: threshold lowered 70% → 65%, reduction raised 0.06 → 0.10,
+  //         minimum meetings lowered 5 → 4 (more sensitive to H2H patterns)
+  // Dominant H2H = one player consistently beats the other → wins quickly
+  let h2hDominanceFlag = false;
+  let h2hDominanceReduction = 0;
+  if (h2h.h2hTotal >= 4) {
+    const dominance = Math.max(h2h.h2hWinRateA, 1 - h2h.h2hWinRateA);
+    if (dominance >= 0.65) {
+      h2hDominanceFlag      = true;
+      // Scale reduction: 65% dominance = -0.07, 80%+ dominance = -0.12
+      h2hDominanceReduction = Math.min(0.12, 0.07 + (dominance - 0.65) * 0.33);
+    }
+  }
+
+  // ── Form momentum: hot streaks signal less competitive matches ───────────
+  // FIX 1: penalty now scales with the severity of the streak mismatch.
+  // Old code: flat -5% regardless of whether it was a 3-streak vs a 5-streak.
+  // New code: -4% per streak length of the HOT player, capped at -20%.
+  // Troian 5-streak vs Volkov 2-streak → 0.04 × 5 = -0.20 reduction
+  // That alone drops 76% → 56% (borderline NO BET) — which was correct.
+  //
+  // Trigger: hot player ≥ 2 wins AND cold player ≤ -1 loss (more sensitive)
+  // (old trigger required ≥3 hot AND ≤-3 cold — too strict, missed the match)
+  const hotStreakA  = formA.streak >= 2;
+  const coldStreakB = formB.streak <= -1;
+  const hotStreakB  = formB.streak >= 2;
+  const coldStreakA = formA.streak <= -1;
+  const mismatchForm = (hotStreakA && coldStreakB) || (hotStreakB && coldStreakA);
+
+  let formMismatchReduction = 0;
+  if (mismatchForm) {
+    // Use the longer of the two streaks as the severity driver
+    const hotStreak = hotStreakA ? formA.streak : formB.streak;
+    formMismatchReduction = Math.min(0.20, 0.04 * hotStreak);
+  }
+
+  // Both on winning streaks or both mixed → more likely to compete hard
+  const bothHot   = formA.streak >= 2 && formB.streak >= 2;
+  const formBoost = bothHot ? 0.04 : 0;
+
+  // ── CONFIDENCE SCORING (0–4) ──────────────────────────────────────────────
+  let confidenceScore = 0;
+
+  // Games played (reliability of Elo)
+  if      (minGames >= 50) confidenceScore += 3;
+  else if (minGames >= 20) confidenceScore += 2;
+  else if (minGames >= 10) confidenceScore += 1;
+
+  // Win rate balance
+  if (winRateGapFlag && minGames >= 10) confidenceScore += 1;
+
+  // Form data available
+  if (formA.lastN.length >= 3 && formB.lastN.length >= 3) confidenceScore += 1;
+
+  // H2H data available
+  if (h2h.h2hTotal >= 5) confidenceScore += 1;
+
+  // Map to label
+  let confidenceLevel;
+  if      (confidenceScore >= 6) confidenceLevel = "ELITE";
+  else if (confidenceScore >= 4) confidenceLevel = "HIGH";
+  else if (confidenceScore >= 2) confidenceLevel = "MEDIUM";
+  else                            confidenceLevel = "LOW";
+
+  // ── OVER 3.5 SETS PROBABILITY ────────────────────────────────────────────
+  // Base from Elo gap (same lookup as v1)
   let probOver35Sets;
-  if (eloDiff >= 400) probOver35Sets = 0.18;
+  if      (eloDiff >= 400) probOver35Sets = 0.18;
   else if (eloDiff >= 300) probOver35Sets = 0.27;
   else if (eloDiff >= 200) probOver35Sets = 0.38;
   else if (eloDiff >= 150) probOver35Sets = 0.46;
   else if (eloDiff >= 100) probOver35Sets = 0.54;
-  else if (eloDiff >= 50) probOver35Sets = 0.6;
-  else probOver35Sets = 0.65;
+  else if (eloDiff >= 50)  probOver35Sets = 0.60;
+  else                      probOver35Sets = 0.65;
 
-  const minGames = Math.min(gamesA, gamesB);
-  if (minGames < 20) probOver35Sets += 0.05;
+  // Adjustments
+  if (winRateGapFlag)  probOver35Sets = Math.min(probOver35Sets + 0.08, 0.82);
+  if (formBalanced)    probOver35Sets = Math.min(probOver35Sets + 0.04, 0.82);
+  if (formBoost)       probOver35Sets = Math.min(probOver35Sets + formBoost, 0.82);
+  probOver35Sets -= h2hDominanceReduction;
+  probOver35Sets -= formMismatchReduction;
+
+  if (minGames < 20)  probOver35Sets += 0.03;
   if (minGames > 200) probOver35Sets -= 0.03;
+
   probOver35Sets = Math.max(0.12, Math.min(0.82, probOver35Sets));
   const probUnder35Sets = 1 - probOver35Sets;
 
-  // CRITICAL FIX: OVER 3.5 SETS strongly implies OVER 74.5 POINTS
-  // In table tennis, a 4-set match averages ~65-80 points
-  // A 5-set match averages ~80-110 points
-  // Therefore: P(OVER 74.5) should be HIGH when P(OVER 3.5) is HIGH
-
-  // Probability of 5 sets
+  // ── OVER 74.5 POINTS PROBABILITY ────────────────────────────────────────
   let probFiveSets;
-  if (eloDiff >= 300) probFiveSets = 0.05;
-  else if (eloDiff >= 200) probFiveSets = 0.1;
+  if      (eloDiff >= 300) probFiveSets = 0.05;
+  else if (eloDiff >= 200) probFiveSets = 0.10;
   else if (eloDiff >= 100) probFiveSets = 0.18;
-  else if (eloDiff >= 50) probFiveSets = 0.25;
-  else probFiveSets = 0.3;
+  else if (eloDiff >= 50)  probFiveSets = 0.25;
+  else                      probFiveSets = 0.30;
 
-  // Probability of exactly 4 sets
-  const probFourSets = probOver35Sets - probFiveSets;
+  const probFourSets  = Math.max(0, probOver35Sets - probFiveSets);
+  const probThreeSets = probUnder35Sets;
 
-  // Points probability model:
-  // - 3-0 match (3 sets): typically 33-45 points → UNDER 74.5 (95% of time)
-  // - 3-1 match (4 sets): typically 50-80 points → OVER 74.5 ~30-40% of time (close/long sets)
-  // - 3-2 match (5 sets): typically 75-110 points → OVER 74.5 ~90% of time
+  const pOver745 =
+    probThreeSets * 0.02 +
+    probFourSets  * 0.35 +
+    probFiveSets  * 0.90;
 
-  const probOver745IfThreeSets = 0.02; // 3-set match almost always UNDER
-  const probOver745IfFourSets = 0.35; // 4-set match: 35% chance of OVER (close sets)
-  const probOver745IfFiveSets = 0.9; // 5-set match: 90% chance of OVER
+  let probOver745  = Math.max(0.05, Math.min(0.85, pOver745));
+  const probUnder745 = 1 - probOver745;
 
-  // Weighted probability
-  let probOver745Points =
-    probUnder35Sets * probOver745IfThreeSets +
-    probFourSets * probOver745IfFourSets +
-    probFiveSets * probOver745IfFiveSets;
-
-  probOver745Points = Math.max(0.05, Math.min(0.85, probOver745Points));
-  const probUnder745Points = 1 - probOver745Points;
-
-  // LOGIC FIX: Recommendations must be consistent
-  // If OVER 3.5 SETS is strongly predicted, points should NOT be UNDER
+  // ── RECOMMENDATIONS ──────────────────────────────────────────────────────
   let sets35Rec = "NO BET";
   let pts745Rec = "NO BET";
 
-  // Sets recommendation
-  if (probOver35Sets > 0.55) {
-    sets35Rec = "OVER 3.5 SETS";
-  } else if (probUnder35Sets > 0.6) {
-    sets35Rec = "UNDER 3.5 SETS";
-  }
+  if      (probOver35Sets  > 0.55) sets35Rec = "OVER 3.5 SETS";
+  else if (probUnder35Sets > 0.60) sets35Rec = "UNDER 3.5 SETS";
 
-  // Points recommendation - CONSISTENCY CHECK
   if (sets35Rec === "OVER 3.5 SETS") {
-    // If we expect OVER 3.5 sets, OVER 74.5 points is more likely
-    if (probOver745Points > 0.55) {
-      pts745Rec = "OVER 74.5 PTS";
-    } else if (probUnder745Points > 0.65) {
-      pts745Rec = "UNDER 74.5 PTS";
-    }
+    pts745Rec = probOver745 > 0.50 ? "OVER 74.5 PTS"  : "NO BET";
   } else if (sets35Rec === "UNDER 3.5 SETS") {
-    // If we expect UNDER 3.5 sets, UNDER 74.5 points is more likely
-    if (probUnder745Points > 0.6) {
-      pts745Rec = "UNDER 74.5 PTS";
-    } else if (probOver745Points > 0.55) {
-      pts745Rec = "OVER 74.5 PTS";
-    }
+    pts745Rec = probUnder745 > 0.60 ? "UNDER 74.5 PTS" : "NO BET";
   } else {
-    // No strong sets prediction, evaluate points independently
-    if (probOver745Points > 0.55) {
-      pts745Rec = "OVER 74.5 PTS";
-    } else if (probUnder745Points > 0.6) {
-      pts745Rec = "UNDER 74.5 PTS";
-    }
+    if      (probOver745  > 0.55) pts745Rec = "OVER 74.5 PTS";
+    else if (probUnder745 > 0.65) pts745Rec = "UNDER 74.5 PTS";
   }
 
-  // PREVENT CONTRADICTORY PREDICTIONS
-  // OVER 3.5 SETS + UNDER 74.5 PTS is almost impossible in real table tennis
-  if (sets35Rec === "OVER 3.5 SETS" && pts745Rec === "UNDER 74.5 PTS") {
-    console.log(
-      `[OU] Warning: Contradiction detected for ${playerA} vs ${playerB} - OVER 3.5 sets doesn't make sense with UNDER 74.5 points`,
-    );
-    // Override points to "NO BET" or force OVER
-    pts745Rec = probOver745Points > 0.4 ? "OVER 74.5 PTS" : "NO BET";
-  }
-
-  // UNDER 3.5 SETS + OVER 74.5 PTS is also very unlikely
-  if (sets35Rec === "UNDER 3.5 SETS" && pts745Rec === "OVER 74.5 PTS") {
-    console.log(
-      `[OU] Warning: Contradiction detected for ${playerA} vs ${playerB} - UNDER 3.5 sets with OVER 74.5 points is unlikely`,
-    );
+  // Conflict resolution
+  if (sets35Rec === "OVER 3.5 SETS"  && pts745Rec === "UNDER 74.5 PTS")
+    pts745Rec = probOver745 > 0.40 ? "OVER 74.5 PTS" : "NO BET";
+  if (sets35Rec === "UNDER 3.5 SETS" && pts745Rec === "OVER 74.5 PTS")
     pts745Rec = "NO BET";
+
+  // ── ESTIMATED ODDS (display only) ────────────────────────────────────────
+  const over35Odds   = eloDiff > 200 ? 2.5 : eloDiff > 100 ? 2.0 : 1.75;
+  const under35Odds  = eloDiff > 200 ? 1.45 : eloDiff > 100 ? 1.75 : 2.0;
+  const over745Odds  = 2.8;
+  const under745Odds = 1.4;
+
+  const edgeOver35   = (probOver35Sets  - 1 / over35Odds)   * 100;
+  const edgeUnder35  = (probUnder35Sets - 1 / under35Odds)  * 100;
+  const edgeOver745  = (probOver745     - 1 / over745Odds)  * 100;
+  const edgeUnder745 = (probUnder745    - 1 / under745Odds) * 100;
+
+  // ── NARRATIVE ────────────────────────────────────────────────────────────
+  const formALabel = formA.streak >= 2
+    ? `🔥 ${formA.streak}-game win streak`
+    : formA.streak <= -2
+    ? `❄️ ${Math.abs(formA.streak)}-game losing streak`
+    : `form: ${(formA.formWinRate * 100).toFixed(0)}%`;
+
+  const formBLabel = formB.streak >= 2
+    ? `🔥 ${formB.streak}-game win streak`
+    : formB.streak <= -2
+    ? `❄️ ${Math.abs(formB.streak)}-game losing streak`
+    : `form: ${(formB.formWinRate * 100).toFixed(0)}%`;
+
+  const h2hLabel = h2h.h2hTotal >= 3
+    ? `H2H: ${h2h.h2hWinsA}-${h2h.h2hWinsB} in last ${h2h.h2hTotal}`
+    : "H2H: limited data";
+
+  // Build warning flags for narrative
+  const warnings = [];
+  if (mismatchForm) {
+    const hotPlayer = hotStreakA ? playerA : playerB;
+    const hotLen    = hotStreakA ? formA.streak : formB.streak;
+    warnings.push(`⚠️ Form mismatch: ${hotPlayer} on ${hotLen}-game streak`);
+  }
+  if (h2hDominanceFlag) {
+    const domPlayer = h2h.h2hWinRateA >= 0.65 ? playerA : playerB;
+    warnings.push(`⚠️ H2H dominated by ${domPlayer} (${Math.round(Math.max(h2h.h2hWinRateA, 1-h2h.h2hWinRateA)*100)}% in last ${h2h.h2hTotal})`);
+  }
+  if (winRateGap >= 0.10) {
+    warnings.push(`⚠️ Win rate gap ${(winRateGap*100).toFixed(0)}pp — not truly balanced`);
   }
 
-  // Edge calculation (estimated market odds)
-  const typicalOver35Odds = eloDiff > 200 ? 2.5 : eloDiff > 100 ? 2.0 : 1.75;
-  const typicalUnder35Odds = eloDiff > 200 ? 1.45 : eloDiff > 100 ? 1.75 : 2.0;
-  const typicalOver745Odds = 2.8; // Realistic odds for OVER 74.5
-  const typicalUnder745Odds = 1.4; // UNDER 74.5 is typically shorter odds
-
-  const edgeOver35 = (probOver35Sets - 1 / typicalOver35Odds) * 100;
-  const edgeUnder35 = (probUnder35Sets - 1 / typicalUnder35Odds) * 100;
-  const edgeOver745 = (probOver745Points - 1 / typicalOver745Odds) * 100;
-  const edgeUnder745 = (probUnder745Points - 1 / typicalUnder745Odds) * 100;
-
-  // Narrative explanation
   let narrative = "";
   if (sets35Rec === "OVER 3.5 SETS") {
-    if (probFiveSets > 0.2) {
-      narrative = `Expected competitive match (${eloDiff} Elo gap). 5 sets likely → high total points expected.`;
-    } else {
-      narrative = `Close match (${eloDiff} Elo gap). Expect 4+ sets with decent total points.`;
-    }
+    narrative = winRateGapFlag
+      ? `Both ~50% win rate + Elo gap ${eloDiff} — competitive, 4+ sets likely. ${h2hLabel}. A: ${formALabel}, B: ${formBLabel}.`
+      : `Close Elo gap (${eloDiff}) suggests 4+ sets. ${h2hLabel}. A: ${formALabel}, B: ${formBLabel}.`;
   } else if (sets35Rec === "UNDER 3.5 SETS") {
-    narrative = `One-sided match (${eloDiff} Elo gap). Expected 3-0 or 3-1 → low total points.`;
+    const reason = [
+      eloDiff >= 150 ? `Elo gap ${eloDiff}` : null,
+      h2hDominanceFlag ? "H2H dominance" : null,
+      mismatchForm ? "form mismatch" : null,
+    ].filter(Boolean).join(" + ");
+    narrative = `${reason} — stronger player likely wins quickly. ${h2hLabel}.`;
   } else {
-    if (eloDiff < 100) {
-      narrative = `Very evenly matched (${eloDiff} Elo gap). Hard to predict set/pount totals.`;
-    } else {
-      narrative = `Moderate gap (${eloDiff} Elo). Could go either way on totals.`;
-    }
+    narrative = `Mixed signals (Elo gap ${eloDiff}, ${h2hLabel}). No strong O/U edge.`;
   }
 
+  // Append warnings to narrative
+  if (warnings.length > 0) {
+    narrative += ` ${warnings.join(" ")}`;
+  }
+
+  const winRateSignal = winRateGapFlag
+    ? `⚖️ Balanced win rates (${(winRateA * 100).toFixed(0)}% vs ${(winRateB * 100).toFixed(0)}%) — OVER 3.5 sets favoured`
+    : `Win rates: ${(winRateA * 100).toFixed(0)}% vs ${(winRateB * 100).toFixed(0)}%`;
+
+  // ── MATCH WINNER PREDICTION ───────────────────────────────────────────────
+  // Blended model: 40% Elo + 30% recent form + 20% lifetime win rate + 10% H2H
+  // All components normalised to Player A's probability (0-1)
+
+  // 1. Elo component (already calculated as winProbFav for the stronger player)
+  const eloWinProbA = ratingA >= ratingB
+    ? winProbFav        // winProbFav = P(stronger wins), A is stronger
+    : 1 - winProbFav;   // A is weaker
+
+  // 2. Recent form component
+  const totalEffForm  = effWinRateA + effWinRateB;
+  const formWinProbA  = totalEffForm > 0 ? effWinRateA / totalEffForm : 0.5;
+
+  // 3. Lifetime win rate component
+  const totalWinRate    = winRateA + winRateB;
+  const lifetimeWinProbA = totalWinRate > 0 ? winRateA / totalWinRate : 0.5;
+
+  // 4. H2H component (only if enough data, else 0.5)
+  const h2hWinProbA = h2h.h2hTotal >= 4 ? h2h.h2hWinRateA : 0.5;
+
+  // Blended winner probability for Player A
+  const blendedWinProbA =
+    eloWinProbA      * 0.40 +
+    formWinProbA     * 0.30 +
+    lifetimeWinProbA * 0.20 +
+    h2hWinProbA      * 0.10;
+
+  const blendedWinProbB = 1 - blendedWinProbA;
+
+  // Determine predicted winner and confidence label
+  const margin = Math.abs(blendedWinProbA - 0.5);
+  let winnerConfidence;
+  if      (margin >= 0.20) winnerConfidence = "STRONG";
+  else if (margin >= 0.12) winnerConfidence = "MODERATE";
+  else if (margin >= 0.06) winnerConfidence = "SLIGHT";
+  else                      winnerConfidence = "TOSS-UP";
+
+  const predictedWinner   = blendedWinProbA >= blendedWinProbB ? playerA : playerB;
+  const predictedWinProb  = Math.max(blendedWinProbA, blendedWinProbB);
+  const predictedLoserProb = 1 - predictedWinProb;
+
+  // Winner prediction line for Telegram
+  const winnerLine = winnerConfidence === "TOSS-UP"
+    ? `🎲 Winner: TOSS-UP (${(blendedWinProbA*100).toFixed(0)}% vs ${(blendedWinProbB*100).toFixed(0)}%)`
+    : `🏆 Predicted Winner: *${predictedWinner}* (${(predictedWinProb*100).toFixed(0)}%) — ${winnerConfidence}`;
+
   return {
-    playerA,
-    playerB,
+    // Players
+    playerA, playerB,
     ratingA: Math.round(ratingA),
     ratingB: Math.round(ratingB),
     eloDiff: Math.round(eloDiff),
     winProbFav: (winProbFav * 100).toFixed(1),
 
-    sets: {
-      market: "Over/Under 3.5 Sets",
-      probOver: (probOver35Sets * 100).toFixed(1),
-      probUnder: (probUnder35Sets * 100).toFixed(1),
-      recommendation: sets35Rec,
-      edgeOver: edgeOver35.toFixed(1),
-      edgeUnder: edgeUnder35.toFixed(1),
-      estOddsOver: typicalOver35Odds,
-      estOddsUnder: typicalUnder35Odds,
+    // Win rates
+    winRateA: (winRateA * 100).toFixed(1),
+    winRateB: (winRateB * 100).toFixed(1),
+    winRateSignal,
+    winRateGapFlag,
+    gamesA: gamesA_real,
+    gamesB: gamesB_real,
+
+    // Recent form
+    formA: {
+      winRate: (formA.formWinRate * 100).toFixed(0),
+      streak:  formA.streak,
+      label:   formALabel,
+      lastN:   formA.lastN,
+    },
+    formB: {
+      winRate: (formB.formWinRate * 100).toFixed(0),
+      streak:  formB.streak,
+      label:   formBLabel,
+      lastN:   formB.lastN,
     },
 
+    // H2H
+    h2h: {
+      winsA:   h2h.h2hWinsA,
+      winsB:   h2h.h2hWinsB,
+      total:   h2h.h2hTotal,
+      winRateA: (h2h.h2hWinRateA * 100).toFixed(0),
+      label:   h2hLabel,
+      dominant: h2hDominanceFlag,
+    },
+
+    // Sets market
+    sets: {
+      market:      "Over/Under 3.5 Sets",
+      probOver:    (probOver35Sets  * 100).toFixed(1),
+      probUnder:   (probUnder35Sets * 100).toFixed(1),
+      recommendation: sets35Rec,
+      edgeOver:    edgeOver35.toFixed(1),
+      edgeUnder:   edgeUnder35.toFixed(1),
+      estOddsOver:  over35Odds,
+      estOddsUnder: under35Odds,
+    },
+
+    // Points market
     points: {
-      market: "Over/Under 74.5 Points",
-      probOver: (probOver745Points * 100).toFixed(1),
-      probUnder: (probUnder745Points * 100).toFixed(1),
+      market:      "Over/Under 74.5 Points",
+      probOver:    (probOver745  * 100).toFixed(1),
+      probUnder:   (probUnder745 * 100).toFixed(1),
       recommendation: pts745Rec,
-      edgeOver: edgeOver745.toFixed(1),
-      edgeUnder: edgeUnder745.toFixed(1),
-      estOddsOver: typicalOver745Odds,
-      estOddsUnder: typicalUnder745Odds,
+      edgeOver:    edgeOver745.toFixed(1),
+      edgeUnder:   edgeUnder745.toFixed(1),
+      estOddsOver:  over745Odds,
+      estOddsUnder: under745Odds,
     },
 
     narrative,
-    confidence: minGames >= 30 ? "HIGH" : minGames >= 10 ? "MEDIUM" : "LOW",
+    confidence:      confidenceLevel,
+    confidenceScore,
+
+    // Winner prediction
+    winner: {
+      predicted:    predictedWinner,
+      probA:        (blendedWinProbA  * 100).toFixed(0),
+      probB:        (blendedWinProbB  * 100).toFixed(0),
+      confidence:   winnerConfidence,
+      line:         winnerLine,
+      // Breakdown for debugging
+      components: {
+        elo:      (eloWinProbA      * 100).toFixed(0),
+        form:     (formWinProbA     * 100).toFixed(0),
+        lifetime: (lifetimeWinProbA * 100).toFixed(0),
+        h2h:      (h2hWinProbA      * 100).toFixed(0),
+      },
+    },
   };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// BATCH GENERATOR
+// ─────────────────────────────────────────────────────────────────────────────
 export async function generateOverUnderPredictions(matches) {
   const ouPredictions = [];
 
@@ -228,32 +546,87 @@ export async function generateOverUnderPredictions(matches) {
       const ou = await predictOverUnder(
         match.rating_a || 1500,
         match.rating_b || 1500,
-        match.games_a || 0,
-        match.games_b || 0,
+        match.games_a  || 0,
+        match.games_b  || 0,
         match.player_a,
         match.player_b,
       );
 
-      // Only include matches with clear recommendations
-      const hasSetsBet = ou.sets.recommendation !== "NO BET";
-      const hasPointsBet =
-        ou.points.recommendation !== "NO BET" && ou.confidence !== "LOW";
+      const hasSetsBet   = ou.sets.recommendation   !== "NO BET";
+      const hasPointsBet = ou.points.recommendation !== "NO BET" &&
+                           ou.confidence !== "LOW";
+      const isHighQuality = ou.winRateGapFlag || ou.eloDiff < 150;
 
-      if (hasSetsBet || hasPointsBet) {
+      if ((hasSetsBet || hasPointsBet) && isHighQuality) {
         ouPredictions.push({
           ...ou,
-          matchId: match.id,
+          matchId:    match.id,
           tournament: match.tournament,
           scheduledAt: match.scheduled_at,
           externalId: match.external_id,
         });
       }
-    } catch (err) {
-      // Silently skip errors
-    }
+    } catch (_) {}
   }
 
-  return ouPredictions;
+  // ── COMPOSITE SCORING (FIXED — gamesScore now included) ─────────────────
+  const scoredPredictions = ouPredictions.map((p) => {
+    // 1. Confidence (0-1)
+    const confVal =
+      p.confidence === "ELITE"  ? 1.0 :
+      p.confidence === "HIGH"   ? 0.75 :
+      p.confidence === "MEDIUM" ? 0.5  : 0.25;
+
+    // 2. Over 3.5 probability (0-1)
+    const overProb = parseFloat(p.sets.probOver) / 100;
+
+    // 3. Elo gap (smaller gap = more competitive = higher score)
+    const eloGapScore = Math.max(0, 1 - p.eloDiff / 300);
+
+    // 4. Win rate balance
+    const balanceScore = p.winRateGapFlag ? 1 : 0;
+
+    // 5. Games played (reliability) — WAS CALCULATED BUT NEVER USED IN V1
+    const gamesScore = Math.min(1, (p.gamesA + p.gamesB) / 100);
+
+    // 6. H2H data quality
+    const h2hScore = p.h2h.total >= 10 ? 1 : p.h2h.total >= 5 ? 0.5 : 0;
+
+    // 7. Form alignment (both players have similar form = more competitive)
+    const formDiff = Math.abs(
+      parseFloat(p.formA.winRate) - parseFloat(p.formB.winRate),
+    );
+    const formScore = Math.max(0, 1 - formDiff / 50);
+
+    // ── Weighted composite (sums to 1.0) ──
+    const compositeScore =
+      confVal     * 0.25 +   // 25% — reliability
+      overProb    * 0.25 +   // 25% — signal strength
+      eloGapScore * 0.15 +   // 15% — competitiveness
+      balanceScore * 0.15 +  // 15% — win rate balance
+      gamesScore  * 0.10 +   // 10% — sample size (WAS MISSING IN V1)
+      h2hScore    * 0.05 +   //  5% — H2H quality
+      formScore   * 0.05;    //  5% — form alignment
+
+    // ── Star rating ──
+    let stars = 1;
+    if      (compositeScore >= 0.80) stars = 5;
+    else if (compositeScore >= 0.65) stars = 4;
+    else if (compositeScore >= 0.50) stars = 3;
+    else if (compositeScore >= 0.35) stars = 2;
+
+    return { ...p, compositeScore: Math.round(compositeScore * 100), stars };
+  });
+
+  // Sort: stars first, then compositeScore
+  scoredPredictions.sort((a, b) => {
+    if (b.stars !== a.stars) return b.stars - a.stars;
+    return b.compositeScore - a.compositeScore;
+  });
+
+  // ── QUALITY FILTER: only send score >= 55 to Telegram ───────────────────
+  // (keeps your Telegram clean — removes weak signals)
+  return scoredPredictions.filter((p) => p.compositeScore >= 55);
 }
 
 export default { predictOverUnder, generateOverUnderPredictions };

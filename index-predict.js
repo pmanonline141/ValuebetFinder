@@ -1,17 +1,53 @@
 // table-tennis/index-predict.js
-import generatePredictions from "./services/predictor.js";
+// Focused on Over/Under 3.5 Sets / 74.5 Points predictions.
+// Setka Cup has no public odds feed, so match-winner value betting (which
+// requires market odds) is disabled. O/U predictions only need Elo + win rate,
+// both of which we get directly from Setka Cup's API.
+//
+// PERF: finished results scrape now runs in the background AFTER predictions
+// are sent — so Telegram alerts go out immediately, then DB catches up.
+
 import { bootstrapElo } from "./services/elo-bootstrap.js";
 import { generateOverUnderPredictions } from "./services/over-under-predictor.js";
-import { startBot, sendOverUnderAlertBot } from "./services/telegramBot.js";
 import {
   sendValueBetAlert,
   sendDailyReport,
+  sendOverUnderAlert,
 } from "./services/telegramAlerts.js";
 import UnifiedTableTennisScraper from "./scrapers/unified-scraper.js";
 import pool from "./db/client.js";
 import dotenv from "dotenv";
 
 dotenv.config();
+
+// ── CONFIG ────────────────────────────────────────────────────────────────────
+// Run with: npm start -- --quick  (skips Elo bootstrap + scrape)
+const QUICK_MODE = process.argv.includes("--quick") || false;
+// ──────────────────────────────────────────────────────────────────────────────
+
+// ── TIME HELPERS ──────────────────────────────────────────────────────────────
+function toDisplayTime(utcTimeStr) {
+  if (!utcTimeStr) return "Unknown";
+  const date = new Date(utcTimeStr);
+  date.setHours(date.getHours() + 2);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
+function toDisplayDateTime(utcTimeStr) {
+  if (!utcTimeStr) return "Unknown";
+  const date = new Date(utcTimeStr);
+  date.setHours(date.getHours() + 2);
+  return date.toISOString().replace("T", " ").slice(0, 16);
+}
+
+function endOfTodayUTC() {
+  const end = new Date();
+  end.setUTCHours(23, 59, 59, 999);
+  return end;
+}
+// ──────────────────────────────────────────────────────────────────────────────
 
 async function getDatabaseStats() {
   const [players, matches, ratings, upcoming] = await Promise.all([
@@ -37,7 +73,7 @@ async function getDatabaseStats() {
 
 async function getTopPlayers() {
   const { rows } = await pool.query(`
-    SELECT p.name, r.rating_value 
+    SELECT p.name, r.rating_value
     FROM player_ratings r
     JOIN players p ON r.player_id = p.id
     WHERE r.effective_date = CURRENT_DATE
@@ -48,75 +84,114 @@ async function getTopPlayers() {
 }
 
 async function getUpcomingMatchesForOU() {
-  const { rows } = await pool.query(`
-    SELECT 
-      m.id, m.external_id,
-      p1.name as player_a, p2.name as player_b,
-      t.name as tournament, m.scheduled_at,
-      COALESCE(r1.rating_value, 1500) as rating_a,
-      COALESCE(r2.rating_value, 1500) as rating_b,
-      COALESCE(r1.games_played, 0) as games_a,
-      COALESCE(r2.games_played, 0) as games_b
+  const now = new Date();
+  const endOfDay = endOfTodayUTC();
+
+  console.log(
+    `   Window: ${now.toISOString()} → ${endOfDay.toISOString()} (UTC)`,
+  );
+
+  const { rows } = await pool.query(
+    `
+    SELECT
+      m.id,
+      m.external_id,
+      m.scheduled_at,
+      t.name as tournament,
+      p_a.name as player_a,
+      p_b.name as player_b,
+      r_a.rating_value as rating_a,
+      r_b.rating_value as rating_b,
+      r_a.games_played as games_a,
+      r_b.games_played as games_b
     FROM matches m
-    JOIN players p1 ON m.player_a_id = p1.id
-    JOIN players p2 ON m.player_b_id = p2.id
-    LEFT JOIN tournaments t ON m.tournament_id = t.id
-    LEFT JOIN LATERAL (
-      SELECT rating_value, games_played FROM player_ratings 
-      WHERE player_id = p1.id AND games_played >= 5
-      ORDER BY effective_date DESC LIMIT 1
-    ) r1 ON true
-    LEFT JOIN LATERAL (
-      SELECT rating_value, games_played FROM player_ratings 
-      WHERE player_id = p2.id AND games_played >= 5
-      ORDER BY effective_date DESC LIMIT 1
-    ) r2 ON true
+    JOIN tournaments t ON m.tournament_id = t.id
+    JOIN players p_a ON m.player_a_id = p_a.id
+    JOIN players p_b ON m.player_b_id = p_b.id
+    LEFT JOIN player_ratings r_a ON p_a.id = r_a.player_id
+      AND r_a.effective_date = CURRENT_DATE
+    LEFT JOIN player_ratings r_b ON p_b.id = r_b.player_id
+      AND r_b.effective_date = CURRENT_DATE
     WHERE m.status = 'upcoming'
       AND m.scheduled_at > NOW()
-      AND m.scheduled_at < NOW() + INTERVAL '24 hours'
-      AND m.player_a_id != m.player_b_id
+      AND m.scheduled_at <= $1
+      AND t.name NOT ILIKE '%team%'
+      AND t.name NOT ILIKE '%mixed%'
+      AND t.name NOT ILIKE '%doubles%'
     ORDER BY m.scheduled_at ASC
-    LIMIT 200
-  `);
+    `,
+    [endOfDay.toISOString()],
+  );
+
   return rows;
 }
 
+// ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
   const startTime = Date.now();
-  console.log("🏓 Table Tennis Value Bet Finder - Daily Run");
-  console.log(`📅 ${new Date().toLocaleString()}\n`);
+
+  // Hoisted so the finally block can always await it
+  let resultsScrapePromise = Promise.resolve();
+
+  console.log("🏓 Table Tennis Over/Under Predictor");
+  console.log(
+    `📅 ${new Date().toLocaleDateString()}  🕐 ${toDisplayTime(new Date().toISOString())} (UTC+2)`,
+  );
+
+  if (QUICK_MODE) {
+    console.log(
+      "⚡ QUICK MODE: Using existing data (skip bootstrap + scrape)\n",
+    );
+  } else {
+    console.log("🔄 FULL MODE: Refresh Elo + scrape fresh data\n");
+  }
 
   try {
-    // ── Start Telegram bot (enables /scan, /status, /help commands) ───────────
-    console.log("[TT-Bot] Starting Telegram bot...");
-    startBot();
-    console.log("[TT-Bot] Bot listening for /scan, /status, /help\n");
-
-    // ── Step 1: Refresh Elo ratings ───────────────────────────────────────────
-    console.log("🔄 Refreshing Elo ratings (last 7 days)...");
-    try {
-      await bootstrapElo(7);
-      console.log("✅ Elo ratings refreshed\n");
-    } catch (eloErr) {
-      console.warn(
-        `⚠️  Elo refresh failed (using cached ratings): ${eloErr.message}\n`,
-      );
+    // ── Step 1: Refresh Elo ratings ──────────────────────────────────────────
+    if (!QUICK_MODE) {
+      console.log("🔄 Refreshing Elo ratings (last 7 days)...");
+      try {
+        await bootstrapElo(7);
+        console.log("✅ Elo ratings refreshed\n");
+      } catch (eloErr) {
+        console.warn(`⚠️ Elo refresh failed: ${eloErr.message}\n`);
+      }
+    } else {
+      console.log("⏭️ Skipping Elo refresh (using existing ratings)\n");
     }
 
-    // ── Step 2: Scrape fresh matches ──────────────────────────────────────────
-    console.log("🔍 Scraping fresh matches...");
-    try {
+    // ── Step 2: Scrape upcoming + fire results in background ─────────────────
+    if (!QUICK_MODE) {
+      console.log("🔍 Scraping fresh matches...");
       const scraper = new UnifiedTableTennisScraper();
       await scraper.init();
-      const scraped = await scraper.scrapeAllSources();
-      await scraper.saveMatchesToDB(scraped);
+
+      const upcoming = await scraper.scrapeAllSources();
+      await scraper.saveMatchesToDB(upcoming);
+      console.log(`✅ Scraped ${upcoming.length} upcoming matches`);
+
+      // Fire finished results scrape in the background — don't block predictions
+      console.log(
+        "📊 Fetching recent finished results (background, non-blocking)...",
+      );
+      resultsScrapePromise = scraper
+        .scrapeFinishedResults(3)
+        .then((finished) => scraper.saveResultsToDB(finished))
+        .then((count) =>
+          console.log(`[BG] ✅ Finished results saved: ${count} rows`),
+        )
+        .catch((err) =>
+          console.warn(`[BG] ⚠️ Results scrape failed: ${err.message}`),
+        );
+
+      // Close scraper connection — pool stays open for DB ops
       await scraper.close();
-      console.log(`✅ Scraped ${scraped.length} matches\n`);
-    } catch (scrapeErr) {
-      console.warn(`⚠️  Scrape failed: ${scrapeErr.message}\n`);
+      console.log(); // blank line
+    } else {
+      console.log("⏭️ Skipping scrape (using existing data)\n");
     }
 
-    // ── Step 3: Database status ───────────────────────────────────────────────
+    // ── Step 3: Database stats ───────────────────────────────────────────────
     const stats = await getDatabaseStats();
     console.log("📊 Database Status:");
     console.log(`   • Total Players: ${stats.totalPlayers.toLocaleString()}`);
@@ -128,7 +203,6 @@ async function main() {
       `   • Active Players (30d): ${stats.activePlayers.toLocaleString()}\n`,
     );
 
-    // ── Step 4: Top players ───────────────────────────────────────────────────
     const topPlayers = await getTopPlayers();
     if (topPlayers.length > 0) {
       console.log("🏆 Top 5 Players by Elo:");
@@ -140,63 +214,122 @@ async function main() {
       console.log();
     }
 
-    // ── Step 5: Generate value bets ───────────────────────────────────────────
-    console.log("🎯 Analyzing value bets...");
-    const { predictions, valueBets } = await generatePredictions();
-
-    // ── Step 6: Generate Over/Under predictions ───────────────────────────────
+    // ── Step 4: Generate Over/Under predictions ──────────────────────────────
     console.log("📐 Generating Over/Under predictions...");
-    const upcomingMatches = await getUpcomingMatchesForOU();
-    const ouPredictions = await generateOverUnderPredictions(upcomingMatches);
-    console.log(`   Found ${ouPredictions.length} O/U signals\n`);
+    const matches = await getUpcomingMatchesForOU();
+    console.log(`   Candidate matches (today only): ${matches.length}`);
 
-    // ── Step 7: Send value bet alerts (up to 10) ──────────────────────────────
-    const MAX_ALERTS = 10;
-
-    if (valueBets && valueBets.length > 0) {
-      console.log(
-        `\n💰 Found ${valueBets.length} value bets! Sending top ${Math.min(valueBets.length, MAX_ALERTS)}...`,
-      );
-      for (const bet of valueBets.slice(0, MAX_ALERTS)) {
-        console.log(
-          `   • ${bet.playerA} vs ${bet.playerB}: +${bet.edgePercent}% edge`,
-        );
-        await sendValueBetAlert(bet);
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-      if (valueBets.length > MAX_ALERTS) {
-        console.log(
-          `   ℹ️  ${valueBets.length - MAX_ALERTS} additional bets not sent (cap: ${MAX_ALERTS})`,
-        );
-      }
-    } else {
-      console.log("\n📊 No value bets found above threshold today.");
+    if (matches.length === 0) {
+      console.log("   No upcoming matches found for today.");
+      const runtime = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`\n✅ Daily run complete (${runtime}s)`);
+      console.log(`   📐 O/U signals: 0`);
+      return;
     }
 
-    // ── Step 8: Send Over/Under alerts (up to 10) ─────────────────────────────
+    const ouPredictions = await generateOverUnderPredictions(matches);
+    console.log(`   Found ${ouPredictions.length} qualified O/U signals\n`);
+
+    // ── Step 5: Display ALL signals + TOP 4 UNIQUE picks ─────────────────────
     if (ouPredictions.length > 0) {
-      console.log(
-        `\n📐 Sending ${Math.min(ouPredictions.length, MAX_ALERTS)} O/U predictions...`,
-      );
-      for (const ou of ouPredictions.slice(0, MAX_ALERTS)) {
+      const allPicks = ouPredictions.slice(0, 15);
+
+      console.log(`📊 ALL ${allPicks.length} O/U SIGNALS (sorted by score):\n`);
+
+      for (let i = 0; i < allPicks.length; i++) {
+        const p = allPicks[i];
+        const displayTime = toDisplayTime(p.scheduledAt);
+        const starEmoji = "⭐".repeat(p.stars || 1);
+
         console.log(
-          `   • ${ou.playerA} vs ${ou.playerB} | Sets: ${ou.sets.recommendation} | Pts: ${ou.points.recommendation}`,
+          `  ${i + 1}. ${p.playerA} vs ${p.playerB} @ ${displayTime} (UTC+2)`,
         );
-        await sendOverUnderAlertBot(ou);
+        console.log(`     ${p.tournament || "Setka Cup"}`);
+        console.log(
+          `     Elo: ${p.ratingA} vs ${p.ratingB} (gap: ${p.eloDiff}) | Games: ${p.gamesA || 0} vs ${p.gamesB || 0}`,
+        );
+        console.log(
+          `     Win rates: ${p.winRateA}% vs ${p.winRateB}% ${p.winRateGapFlag ? "⚖️ BALANCED" : ""}`,
+        );
+        console.log(
+          `     Sets: ${p.sets.recommendation} (${p.sets.probOver}%) | Confidence: ${p.confidence} ${starEmoji} | Score: ${p.compositeScore}/100`,
+        );
+        console.log();
+      }
+
+      // ── Get TOP 4 UNIQUE picks (no duplicate players) ──────────────────────
+      const uniquePicks = [];
+      const seenPlayers = new Set();
+
+      for (const p of ouPredictions) {
+        if (!seenPlayers.has(p.playerA) && !seenPlayers.has(p.playerB)) {
+          uniquePicks.push(p);
+          seenPlayers.add(p.playerA);
+          seenPlayers.add(p.playerB);
+        }
+        if (uniquePicks.length >= 4) break;
+      }
+
+      console.log(
+        `🎯 TOP ${uniquePicks.length} UNIQUE PICKS (no duplicate players):\n`,
+      );
+
+      for (let i = 0; i < uniquePicks.length; i++) {
+        const p = uniquePicks[i];
+        const displayTime = toDisplayTime(p.scheduledAt);
+        const starEmoji = "⭐".repeat(p.stars || 1);
+
+        console.log(
+          `  ${i + 1}. ${p.playerA} vs ${p.playerB} @ ${displayTime} (UTC+2)`,
+        );
+        console.log(`     ${p.tournament || "Setka Cup"}`);
+        console.log(
+          `     Elo: ${p.ratingA} vs ${p.ratingB} (gap: ${p.eloDiff}) | Games: ${p.gamesA || 0} vs ${p.gamesB || 0}`,
+        );
+        console.log(
+          `     Win rates: ${p.winRateA}% vs ${p.winRateB}% ${p.winRateGapFlag ? "⚖️ BALANCED" : ""}`,
+        );
+        console.log(
+          `     Sets: ${p.sets.recommendation} (${p.sets.probOver}%) | Points: ${p.points.recommendation}`,
+        );
+        console.log(
+          `     Confidence: ${p.confidence} ${starEmoji} | Score: ${p.compositeScore}/100`,
+        );
+        console.log(`     📝 ${p.narrative}`);
+        console.log();
+      }
+
+      // ── Step 6: Send TOP 4 UNIQUE to Telegram ──────────────────────────────
+      console.log(
+        `📨 Sending top ${uniquePicks.length} UNIQUE O/U predictions to Telegram...`,
+      );
+
+      for (const prediction of uniquePicks) {
+        prediction.displayTime = toDisplayTime(prediction.scheduledAt);
+        prediction.displayDateTime = toDisplayDateTime(prediction.scheduledAt);
+
+        await sendOverUnderAlert(prediction);
         await new Promise((r) => setTimeout(r, 1500));
       }
+
+      console.log(`✅ Sent ${uniquePicks.length} alerts`);
+    } else {
+      console.log("📊 No qualified O/U predictions found today.");
     }
 
-    // ── Step 9: Daily summary ─────────────────────────────────────────────────
+    // ── Step 7: Daily report ─────────────────────────────────────────────────
     const runtime = ((Date.now() - startTime) / 1000).toFixed(1);
     const summaryStats = {
-      totalMatches: predictions?.length || 0,
-      valueBets: valueBets?.length || 0,
-      ouPredictions: ouPredictions.length,
-      topMatch: valueBets?.[0]
-        ? `${valueBets[0].playerA} vs ${valueBets[0].playerB}`
-        : null,
-      topEdge: valueBets?.[0] ? `${valueBets[0].edgePercent}%` : null,
+      totalMatches: matches.length || 0,
+      valueBets: ouPredictions.length || 0,
+      topMatch:
+        ouPredictions.length > 0
+          ? `${ouPredictions[0].playerA} vs ${ouPredictions[0].playerB}`
+          : null,
+      topEdge:
+        ouPredictions.length > 0
+          ? `${ouPredictions[0].confidence} (${ouPredictions[0].compositeScore}/100)`
+          : null,
       activePlayers: stats.activePlayers,
       avgElo: topPlayers.length
         ? Math.round(
@@ -210,21 +343,20 @@ async function main() {
     await sendDailyReport(summaryStats);
 
     console.log(`\n✅ Daily run complete (${runtime}s)`);
-    console.log(`   📊 Analyzed: ${summaryStats.totalMatches} matches`);
-    console.log(`   🎯 Value bets: ${summaryStats.valueBets}`);
-    console.log(`   📐 O/U signals: ${summaryStats.ouPredictions}`);
-
-    // ── Keep process alive for bot polling ────────────────────────────────────
-    // Bot polling keeps the process running so /scan works anytime
-    console.log(
-      "\n🤖 Bot active — send /scan in Telegram to trigger a fresh scan anytime.",
-    );
+    console.log(`   📊 Candidate matches: ${matches.length}`);
+    console.log(`   📐 O/U signals: ${ouPredictions.length}`);
+    console.log(`   📨 Top alerts sent: ${Math.min(ouPredictions.length, 4)}`);
+    console.log(`   🔄 Background results scrape still running...`);
   } catch (err) {
     console.error("❌ Fatal error:", err.message);
     console.error(err.stack);
-    process.exit(1);
+  } finally {
+    // Wait for background results scrape to finish before closing the pool
+    console.log("\n⏳ Waiting for background results scrape to finish...");
+    await resultsScrapePromise;
+    await pool.end().catch(() => {});
+    console.log("🏁 Done.");
   }
-  // NOTE: No pool.end() here — bot polling keeps process alive
 }
 
 main().catch(console.error);

@@ -1,0 +1,391 @@
+{
+  "version_id": "v_1794407752",
+  "created_at": "2026-11-11T14:35:52Z",
+  "metrics": {
+    "gbm": {
+      "log_loss": 0.59229,
+      "brier_score": 0.20135,
+      "rate_correct_no": 0.9987,
+      "rate_correct_yes": 0.0032,
+      "accuracy": 0.7111,
+      "roc_auc": 0.5948,
+      "pr_auc_no": 0.7673,
+      "pr_auc_yes": 0.38,
+      "total_test_matches": 1066,
+      "class_counts": {
+        "no_outcomes": 758,
+        "yes_outcomes": 308,
+        "base_rate_no": 0.7111
+      },
+      "confusion_matrix": {
+        "true_negatives_correct_yes": 1,
+        "false_positives_missed_yes": 307,
+        "false_negatives_missed_no": 1,
+        "true_positives_correct_no": 757
+      },
+      "calibration": {
+        "brier_score": 0.20135,
+        "expected_calibration_error": 0.03395,
+        "maximum_calibration_error": 0.59195,
+        "brier_decomposition": {
+          "reliability": 0.00233,
+          "resolution": 0.00641,
+          "uncertainty": 0.20545
+        },
+        "prob_true": [
+          0.0,
+          1.0,
+          0.4545,
+          0.6078,
+          0.7505,
+          0.7718,
+          0.8333
+        ],
+        "prob_pred": [
+          0.3836,
+          0.408,
+          0.5774,
+          0.6592,
+          0.7425,
+          0.8323,
+          0.932
+        ],
+        "bin_details": [
+          {
+            "bin_idx": 3,
+            "bin_range": "0.30-0.40",
+            "count": 1,
+            "mean_pred": 0.3836,
+            "fraction_positive": 0.0,
+            "calibration_gap": 0.3836
+          },
+          {
+            "bin_idx": 4,
+            "bin_range": "0.40-0.50",
+            "count": 1,
+            "mean_pred": 0.408,
+            "fraction_positive": 1.0,
+            "calibration_gap": 0.592
+          },
+          {
+            "bin_idx": 5,
+            "bin_range": "0.50-0.60",
+            "count": 22,
+            "mean_pred": 0.5774,
+            "fraction_positive": 0.4545,
+            "calibration_gap": 0.1228
+          },
+          {
+            "bin_idx": 6,
+            "bin_range": "0.60-0.70",
+            "count": 283,
+            "mean_pred": 0.6592,
+            "fraction_positive": 0.6078,
+            "calibration_gap": 0.0514
+          },
+          {
+            "bin_idx": 7,
+            "bin_range": "0.70-0.80",
+            "count": 541,
+            "mean_pred": 0.7425,
+            "fraction_positive": 0.7505,
+            "calibration_gap": 0.008
+          },
+          {
+            "bin_idx": 8,
+            "bin_range": "0.80-0.90",
+            "count": 206,
+            "mean_pred": 0.8323,
+            "fraction_positive": 0.7718,
+            "calibration_gap": 0.0605
+          },
+          {
+            "bin_idx": 9,
+            "bin_range": "0.90-1.00",
+            "count": 12,
+            "mean_pred": 0.932,
+            "fraction_positive": 0.8333,
+            "calibration_gap": 0.0986
+          }
+        ]
+      }
+    },
+    "logistic_baseline": {
+      "log_loss": 0.58485,
+      "brier_score": 0.19847,
+      "rate_correct_no": 0.996,
+      "rate_correct_yes": 0.0097,
+      "accuracy": 0.7111,
+      "roc_auc": 0.6168,
+      "pr_auc_no": 0.7769,
+      "pr_auc_yes": 0.4007,
+      "total_test_matches": 1066,
+      "class_counts": {
+        "no_outcomes": 758,
+        "yes_outcomes": 308,
+        "base_rate_no": 0.7111
+      },
+      "confusion_matrix": {
+        "true_negatives_correct_yes": 3,
+        "false_positives_missed_yes": 305,
+        "false_negatives_missed_no": 3,
+        "true_positives_correct_no": 755
+      },
+      "calibration": {
+        "brier_score": 0.19847,
+        "expected_calibration_error": 0.02197,
+        "maximum_calibration_error": 0.0906,
+        "brier_decomposition": {
+          "reliability": 0.00091,
+          "resolution": 0.00765,
+          "uncertainty": 0.20545
+        },
+        "prob_true": [
+          0.5,
+          0.4773,
+          0.6157,
+          0.7416,
+          0.8209
+        ],
+        "prob_pred": [
+          0.4912,
+          0.5679,
+          0.6595,
+          0.7526,
+          0.8266
+        ],
+        "bin_details": [
+          {
+            "bin_idx": 4,
+            "bin_range": "0.40-0.50",
+            "count": 6,
+            "mean_pred": 0.4912,
+            "fraction_positive": 0.5,
+            "calibration_gap": 0.0088
+          },
+          {
+            "bin_idx": 5,
+            "bin_range": "0.50-0.60",
+            "count": 44,
+            "mean_pred": 0.5679,
+            "fraction_positive": 0.4773,
+            "calibration_gap": 0.0906
+          },
+          {
+            "bin_idx": 6,
+            "bin_range": "0.60-0.70",
+            "count": 281,
+            "mean_pred": 0.6595,
+            "fraction_positive": 0.6157,
+            "calibration_gap": 0.0439
+          },
+          {
+            "bin_idx": 7,
+            "bin_range": "0.70-0.80",
+            "count": 534,
+            "mean_pred": 0.7526,
+            "fraction_positive": 0.7416,
+            "calibration_gap": 0.0111
+          },
+          {
+            "bin_idx": 8,
+            "bin_range": "0.80-0.90",
+            "count": 201,
+            "mean_pred": 0.8266,
+            "fraction_positive": 0.8209,
+            "calibration_gap": 0.0057
+          }
+        ]
+      }
+    },
+    "poisson_baseline": {
+      "log_loss": 0.68876,
+      "brier_score": 0.22926,
+      "rate_correct_no": 0.909,
+      "rate_correct_yes": 0.0909,
+      "accuracy": 0.6726,
+      "roc_auc": 0.5555,
+      "pr_auc_no": 0.7551,
+      "pr_auc_yes": 0.3169,
+      "total_test_matches": 1066,
+      "class_counts": {
+        "no_outcomes": 758,
+        "yes_outcomes": 308,
+        "base_rate_no": 0.7111
+      },
+      "confusion_matrix": {
+        "true_negatives_correct_yes": 28,
+        "false_positives_missed_yes": 280,
+        "false_negatives_missed_no": 69,
+        "true_positives_correct_no": 689
+      },
+      "calibration": {
+        "brier_score": 0.22926,
+        "expected_calibration_error": 0.14413,
+        "maximum_calibration_error": 0.82885,
+        "brier_decomposition": {
+          "reliability": 0.02694,
+          "resolution": 0.00233,
+          "uncertainty": 0.20545
+        },
+        "prob_true": [
+          1.0,
+          0.6,
+          0.76,
+          0.7143,
+          0.6806,
+          0.6637,
+          0.6348,
+          0.736,
+          0.7558
+        ],
+        "prob_pred": [
+          0.1712,
+          0.2529,
+          0.3512,
+          0.4499,
+          0.5522,
+          0.6571,
+          0.7546,
+          0.8537,
+          0.9392
+        ],
+        "bin_details": [
+          {
+            "bin_idx": 1,
+            "bin_range": "0.10-0.20",
+            "count": 1,
+            "mean_pred": 0.1712,
+            "fraction_positive": 1.0,
+            "calibration_gap": 0.8288
+          },
+          {
+            "bin_idx": 2,
+            "bin_range": "0.20-0.30",
+            "count": 15,
+            "mean_pred": 0.2529,
+            "fraction_positive": 0.6,
+            "calibration_gap": 0.3471
+          },
+          {
+            "bin_idx": 3,
+            "bin_range": "0.30-0.40",
+            "count": 25,
+            "mean_pred": 0.3512,
+            "fraction_positive": 0.76,
+            "calibration_gap": 0.4088
+          },
+          {
+            "bin_idx": 4,
+            "bin_range": "0.40-0.50",
+            "count": 56,
+            "mean_pred": 0.4499,
+            "fraction_positive": 0.7143,
+            "calibration_gap": 0.2644
+          },
+          {
+            "bin_idx": 5,
+            "bin_range": "0.50-0.60",
+            "count": 72,
+            "mean_pred": 0.5522,
+            "fraction_positive": 0.6806,
+            "calibration_gap": 0.1284
+          },
+          {
+            "bin_idx": 6,
+            "bin_range": "0.60-0.70",
+            "count": 113,
+            "mean_pred": 0.6571,
+            "fraction_positive": 0.6637,
+            "calibration_gap": 0.0066
+          },
+          {
+            "bin_idx": 7,
+            "bin_range": "0.70-0.80",
+            "count": 178,
+            "mean_pred": 0.7546,
+            "fraction_positive": 0.6348,
+            "calibration_gap": 0.1197
+          },
+          {
+            "bin_idx": 8,
+            "bin_range": "0.80-0.90",
+            "count": 303,
+            "mean_pred": 0.8537,
+            "fraction_positive": 0.736,
+            "calibration_gap": 0.1178
+          },
+          {
+            "bin_idx": 9,
+            "bin_range": "0.90-1.00",
+            "count": 303,
+            "mean_pred": 0.9392,
+            "fraction_positive": 0.7558,
+            "calibration_gap": 0.1835
+          }
+        ]
+      }
+    },
+    "beats_all_baselines_out_of_sample": false
+  },
+  "hyperparameters": {
+    "n_estimators": 300,
+    "learning_rate": 0.03,
+    "max_depth": 5,
+    "num_leaves": 24,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "min_child_samples": 20,
+    "class_weight": "balanced"
+  },
+  "feature_count": 45,
+  "feature_names": [
+    "home_att_strength_l10",
+    "home_def_strength_l10",
+    "home_xg_ratio_l10",
+    "home_clean_sheet_rate_l10",
+    "home_failed_to_score_rate_l10",
+    "home_goal_variance_l10",
+    "home_streak_concede_rate_l10",
+    "home_streak_score_rate_l10",
+    "home_form_pts_l5",
+    "home_form_goal_diff_l5",
+    "home_split_att_l5",
+    "home_split_def_l5",
+    "home_tempo_shots_l10",
+    "home_tempo_sot_l10",
+    "home_tempo_possession_l10",
+    "home_rest_days",
+    "home_congestion_14d",
+    "away_att_strength_l10",
+    "away_def_strength_l10",
+    "away_xg_ratio_l10",
+    "away_clean_sheet_rate_l10",
+    "away_failed_to_score_rate_l10",
+    "away_goal_variance_l10",
+    "away_streak_concede_rate_l10",
+    "away_streak_score_rate_l10",
+    "away_form_pts_l5",
+    "away_form_goal_diff_l5",
+    "away_split_att_l5",
+    "away_split_def_l5",
+    "away_tempo_shots_l10",
+    "away_tempo_sot_l10",
+    "away_tempo_possession_l10",
+    "away_rest_days",
+    "away_congestion_14d",
+    "league_no_streak_rate",
+    "league_avg_goals",
+    "h2h_matches_count",
+    "h2h_no_streak_rate",
+    "h2h_avg_goals",
+    "expected_total_goals_proxy",
+    "att_def_asymmetry",
+    "joint_defensive_strength",
+    "rest_days_diff",
+    "congestion_diff",
+    "is_cup_match"
+  ],
+  "notes": "Time-based chronological train/val/test run across top European leagues.",
+  "bundle_file": "v_1794407752\\model_bundle.pkl"
+}

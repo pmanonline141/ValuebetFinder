@@ -1,0 +1,143 @@
+# Football 3-In-A-Row Prediction System Configuration
+
+# Target Definition:
+# Binary outcome indicating whether the match did NOT end with any team scoring
+# 3 consecutive unanswered goals without the opponent scoring or equalizing.
+# Target: 1 = NO 3-in-a-row (Complement), 0 = YES 3-in-a-row occurred.
+target:
+  name: "no_three_in_a_row"
+  streak_threshold: 3
+  positive_label: 1  # 1 represents the "NO" event (complement)
+  negative_label: 0  # 0 represents the "YES" event (streak occurred)
+
+# Target Leagues and Selection Rationale
+leagues:
+  - id: "PL"
+    name: "Premier League"
+    country: "England"
+    api_id: 39       # API-Football ID
+    fd_code: "PL"    # Football-Data.org code
+    enabled: true
+    rationale: "Deep historical goal event timestamps, high tactical consistency, minimal data gaps."
+  - id: "PD"
+    name: "La Liga"
+    country: "Spain"
+    api_id: 140
+    fd_code: "PD"
+    enabled: true
+    rationale: "Lower-scoring tactical style provides contrast to EPL, strong event data tracking."
+  - id: "BL1"
+    name: "Bundesliga"
+    country: "Germany"
+    api_id: 78
+    fd_code: "BL1"
+    enabled: true
+    rationale: "High goal frequency league with distinct goal distributions and pace indicators."
+  - id: "SA"
+    name: "Serie A"
+    country: "Italy"
+    api_id: 135
+    fd_code: "SA"
+    enabled: true
+    rationale: "Strong defensive metrics, rigorous tactical structure, reliable match statistics."
+  - id: "FL1"
+    name: "Ligue 1"
+    country: "France"
+    api_id: 61
+    fd_code: "FL1"
+    enabled: true
+    rationale: "Competitive league with clear home/away performance splits and detailed stats."
+
+# Data Provider Configuration
+data_providers:
+  active_provider: "football-data.org"  # Options: "football-data.org", "api-football", "sportmonks", "local_curated"
+  football_data:
+    base_url: "https://api.football-data.org/v4"
+    api_key_env: "FOOTBALL_DATA_API_KEY"
+    rate_limit_per_minute: 10
+    has_event_minutes: true
+  api_football:
+    base_url: "https://v3.football.api-sports.io"
+    api_key_env: "API_FOOTBALL_KEY"
+    rate_limit_per_minute: 10
+    has_event_minutes: true
+  sportmonks:
+    base_url: "https://api.sportmonks.com/v3/football"
+    api_key_env: "SPORTMONKS_API_KEY"
+    rate_limit_per_minute: 60
+    has_event_minutes: true
+  storage:
+    data_dir: "data"
+    raw_cache_file: "data/matches_raw.json"
+    processed_dataset_file: "data/matches_processed.parquet"
+
+# Feature Engineering Parameters
+features:
+  rolling_windows: [5, 10]
+  elo:
+    k_factor: 20.0
+    home_advantage: 65.0
+    initial_rating: 1500.0
+  bayesian_shrinkage:
+    h2h_prior_weight: 4.0  # Weight given to league prior for small H2H samples
+  tempo:
+    possession_available: true
+    shots_available: true
+  schedule:
+    congestion_window_days: 14
+
+# Train / Validation / Test Time Split
+splits:
+  method: "time_based"
+  train_end_date: "2024-05-31"      # Up to 2023/24 season end
+  val_end_date: "2025-05-31"        # 2024/25 season
+  test_start_date: "2025-06-01"     # 2025/26 season onwards (Out-of-sample test)
+
+# Model Training Settings
+modeling:
+  random_state: 42
+  baseline_logistic:
+    C: 0.1
+    max_iter: 1000
+    penalty: "l2"
+    solver: "lbfgs"
+  baseline_poisson:
+    max_goals: 8
+    simulation_draws: 2000
+  lightgbm:
+    n_estimators: 300
+    learning_rate: 0.03
+    max_depth: 5
+    num_leaves: 24
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_samples: 20
+    class_weight: "balanced"
+  xgboost:
+    n_estimators: 250
+    learning_rate: 0.03
+    max_depth: 4
+    subsample: 0.8
+    colsample_bytree: 0.8
+    scale_pos_weight: 1.0
+  calibration:
+    method: "isotonic"  # Options: "isotonic", "sigmoid"
+    cv: 3
+
+# Edge & Value Betting Engine
+value_betting:
+  min_edge_pct: 0.03        # Minimum 3% edge over market implied probability
+  margin_removal: "shin"    # Bookmaker overround removal method
+  max_kelly_fraction: 0.25  # Quarter-Kelly staking guideline
+
+# Continuous Learning & Drift Detection
+continuous_learning:
+  retraining_schedule: "weekly"  # Options: "daily", "weekly", "monthly"
+  drift_detection:
+    psi_warning_threshold: 0.10
+    psi_critical_threshold: 0.20
+    brier_score_degradation_pct: 0.08  # Flag if test Brier score worsens by >8%
+    min_sample_size_drift: 50
+  model_registry:
+    models_dir: "models_store"
+    keep_versions: 5

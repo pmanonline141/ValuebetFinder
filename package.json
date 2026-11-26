@@ -5,16 +5,30 @@
   "description": "Table Tennis value betting system with Elo ratings",
   "main": "index-predict.js",
   "scripts": {
-    "start": "node index-predict.js",
-    "daily": "node index.js",
-    "daily-quick": "node index-predict.js",
-    "status": "node status.js"
+    "start": "node index-football.js",
+    "football": "node index-football.js",
+    "football:dry": "node index-football.js --dry-run",
+    "football:bot": "node bot-football.js",
+    "football:grade": "node index-football.js --grade",
+    "test:football": "node --test tests/football-*.test.js",
+    "daily": "node index-football.js",
+    "daily-quick": "node index-football.js --quick",
+    "bot": "node bot.js",
+    "status": "node status.js",
+    "dev": "concurrently \"npm run bot\" \"npm run daily-quick\""
   },
   "dependencies": {
     "axios": "^1.15.2",
     "dotenv": "^16.6.1",
+    "lodash": "^4.18.1",
+    "ml-cart": "^2.1.1",
     "node-telegram-bot-api": "^0.64.0",
     "pg": "^8.11.0",
-    "pg-pool": "^3.13.0"
+    "pg-pool": "^3.13.0",
+    "simple-statistics": "^7.8.9"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "puppeteer": "^25.1.0"
   }
 }
